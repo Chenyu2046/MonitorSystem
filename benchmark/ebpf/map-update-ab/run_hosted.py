@@ -169,6 +169,12 @@ def single(out, bins, reader, idx, streams, trial, variant):
                     "packets_bias_pct": 100 * (delta["bpf_packets"] / delta["proc_packets"] - 1)}
         finally:
             stop(loader)
+            # The legacy control process can leave the clsact filter behind.
+            # This is an exclusively owned, isolated veth, so recreate its qdisc
+            # each arm; do not delete filters from any other interface.
+            ifp = json.loads(ns(RIGHT, "tc", "-j", "qdisc", "show", "dev", IFACE).stdout)
+            if any(q["kind"] == "clsact" for q in ifp):
+                ns(RIGHT, "tc", "qdisc", "del", "dev", IFACE, "clsact")
 
 
 def main():
