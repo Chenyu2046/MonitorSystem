@@ -74,6 +74,7 @@ jobs:
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
+          # Preserve the preregistered lab warmup before evaluating the statistic.
           # Worker runs with root-only privileges; the script verifies and reads its pidfile.
           bash -n benchmark/thesis/run-hosted-lab.sh
           bash benchmark/thesis/run-hosted-lab.sh
