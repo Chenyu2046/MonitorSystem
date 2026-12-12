@@ -594,10 +594,9 @@ void QueryServiceImpl::SetIncident(const diagnostics::IncidentRecord& incident,
   const auto api_id = request->incident_id();
   const auto sql_id = host_manager_->ResolveSqlIncidentId(api_id);
   std::optional<IncidentDetail> stored;
-  if (query_manager_ && !host_manager_->IsDiagnosticPersistenceDegraded()) {
-    // An uncommitted memory-only alias cannot match an SQL row.
-    stored = sql_id ? query_manager_->QueryIncident(*sql_id)
-                    : std::optional<IncidentDetail>(IncidentDetail{});
+  // An explicit, uncommitted memory alias does not correspond to a SQL row.
+  if (sql_id && query_manager_ && !host_manager_->IsDiagnosticPersistenceDegraded()) {
+    stored = query_manager_->QueryIncident(*sql_id);
   }
   if (context) context->AddInitialMetadata("kernscope-incident-source", stored ? "mysql" : "memory");
   auto incident = stored ? std::move(stored->record)
@@ -605,6 +604,7 @@ void QueryServiceImpl::SetIncident(const diagnostics::IncidentRecord& incident,
   if (!incident) {
     return grpc::Status(grpc::StatusCode::NOT_FOUND, "Incident not found");
   }
+  incident->id = api_id;  // Keep a valid issued memory alias stable after commit.
   SetIncident(*incident, response->mutable_incident());
   return grpc::Status::OK;
 }
