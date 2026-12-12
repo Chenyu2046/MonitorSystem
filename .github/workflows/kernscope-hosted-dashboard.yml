@@ -118,10 +118,15 @@ jobs:
           socat "UNIX-LISTEN:$my_dir/manager.sock,fork,mode=0600" "TCP:127.0.0.1:50051" &
           relay_pid=$!
           timeout 5 bash -c 'until test -S "$1"; do sleep .1; done' _ "$my_dir/manager.sock"
-          # Give the real Worker a neutral hostname and loopback-only network view.
+          # Give the real Worker a neutral hostname and no routable interfaces.
           # No host IP can enter captured UI. System CPU still comes from real kernel.
           sudo ip netns add kernscope-evidence
           sudo ip -n kernscope-evidence link set lo up
+          # The real network collector needs a non-loopback link. Both ends
+          # stay in this namespace, with no IPv4 address or outside peer.
+          sudo ip -n kernscope-evidence link add veth-ks0 type veth peer name veth-ks1
+          sudo ip -n kernscope-evidence link set veth-ks0 up
+          sudo ip -n kernscope-evidence link set veth-ks1 up
           sudo ip netns exec kernscope-evidence socat \
             "TCP-LISTEN:50051,bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:$my_dir/manager.sock" &
           sudo ip netns exec kernscope-evidence unshare --uts bash -c '
