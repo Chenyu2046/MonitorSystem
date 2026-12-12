@@ -1,0 +1,144 @@
+name: KernScope hosted runner smoke
+
+on:
+  push:
+    branches: [bench/thesis-evidence]
+    paths: ['.github/workflows/kernscope-hosted-smoke.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernscope-hosted-smoke
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Inspect runner and install build dependencies
+        shell: bash
+        run: |
+          uname -srvmo
+          nproc
+          free -m
+          df -h .
+          sudo -n true
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            build-essential clang-18 cmake ninja-build pkg-config kmod \
+            libbpf-dev libelf-dev zlib1g-dev libgrpc++-dev libprotobuf-dev \
+            protobuf-compiler protobuf-compiler-grpc libmysqlclient-dev
+      - name: Check matching kernel headers and compile modules
+        id: modules
+        continue-on-error: true
+        shell: bash
+        run: |
+          if ! test -e "/lib/modules/$(uname -r)/build/Makefile"; then
+            sudo apt-get install -y --no-install-recommends "linux-headers-$(uname -r)"
+          fi
+          make -C worker/src/kmod -j2
+      - name: Build native Worker, Manager and unit tests with eBPF
+        id: build
+        continue-on-error: true
+        shell: bash
+        run: |
+          test -r /sys/kernel/btf/vmlinux
+          if ! command -v bpftool >/dev/null || ! bpftool version; then
+            sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)"
+          fi
+          export CLANG=clang-18
+          cmake -S . -B build-hosted -G Ninja -DBUILD_MANAGER=ON -DENABLE_MYSQL=ON \
+            -DBUILD_BENCHMARK=OFF -DENABLE_EBPF=ON -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build-hosted --parallel 2
+          make -C worker/src/ebpf -j2 \
+            .output/tcp_diag.bpf.o .output/block_io_diag.bpf.o .output/sched_diag.bpf.o
+          ctest --test-dir build-hosted --output-on-failure
+      - name: Verify both kernel devices
+        id: devices
+        if: steps.modules.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        run: |
+          sudo insmod worker/src/kmod/softirq_collector.ko
+          sudo insmod worker/src/kmod/cpu_stat_collector.ko
+          sudo udevadm settle --timeout=10
+          test -c /dev/cpu_stat_monitor
+          test -c /dev/cpu_softirq_monitor
+          echo 'PASS: both kernel modules loaded and character devices exist'
+      - name: Verify actual eBPF attachment and MySQL persistence
+        id: e2e
+        if: steps.build.outcome == 'success' && steps.devices.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        run: |
+          compose=(docker compose -p kernscope-smoke -f docker-compose.benchmark.yml -f "$RUNNER_TEMP/compose-smoke.yml")
+          cat > "$RUNNER_TEMP/compose-smoke.yml" <<'YAML'
+          services:
+            mysql:
+              ports: ['127.0.0.1:3306:3306']
+          YAML
+          cleanup() {
+            if [[ -n "${worker_pid:-}" ]]; then sudo -n kill -TERM "$worker_pid" 2>/dev/null || true; fi
+            if [[ -n "${manager_pid:-}" ]]; then kill "$manager_pid" 2>/dev/null || true; fi
+            for log in manager worker; do
+              if test -f "$RUNNER_TEMP/$log.log"; then tail -n 65 "$RUNNER_TEMP/$log.log"; fi
+            done
+            "${compose[@]}" down --volumes >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          if systemctl is-active --quiet mysql.service; then sudo systemctl stop mysql.service; fi
+          "${compose[@]}" up -d --wait --wait-timeout 120 mysql
+          MONITOR_MYSQL_HOST=127.0.0.1 MONITOR_MYSQL_USER=benchmark \
+            MONITOR_MYSQL_PASSWORD=benchmark_only_password MONITOR_MYSQL_DATABASE=monitor_db \
+            ./build-hosted/manager/manager 127.0.0.1:50051 > "$RUNNER_TEMP/manager.log" 2>&1 &
+          manager_pid=$!
+          timeout 15 bash -c 'until (: >/dev/tcp/127.0.0.1/50051) 2>/dev/null; do sleep 1; done'
+          sudo -n env KERNSCOPE_PROBE_MODE=always-on KERNSCOPE_DIAGNOSTIC_LOG=1 \
+            KERNSCOPE_NORMAL_INTERVAL_MS=1000 KERNSCOPE_BENCH_DISABLE_STACK_PROFILING=1 \
+            timeout --signal=TERM 75 ./build-hosted/worker/worker 127.0.0.1:50051 1 \
+            > "$RUNNER_TEMP/worker.log" 2>&1 &
+          worker_pid=$!
+          rows=0
+          for attempt in {1..20}; do
+            sleep 2
+            rows=$("${compose[@]}" exec -T -e MYSQL_PWD=benchmark_only_password mysql \
+              mysql -ubenchmark -N monitor_db -e 'SELECT COUNT(*) FROM server_performance;' | tr -d '[:space:]')
+            [[ "$rows" =~ ^[0-9]+$ ]]
+            if (( rows >= 3 )); then break; fi
+          done
+          echo "Persisted real Worker rows: $rows"
+          for probe in TCP BLOCK_IO SCHEDULER; do
+            if grep -E "probe=$probe event=attached([[:space:]]|$)" "$RUNNER_TEMP/worker.log"; then
+              echo "PASS: $probe attached"
+            else
+              echo "::warning::$probe did not attach"
+            fi
+          done
+          (( rows >= 3 ))
+          for probe in TCP BLOCK_IO SCHEDULER; do
+            grep -Eq "probe=$probe event=attached([[:space:]]|$)" "$RUNNER_TEMP/worker.log"
+          done
+      - name: Summarize and unload smoke modules
+        if: always()
+        shell: bash
+        env:
+          MODULES: ${{ steps.modules.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          DEVICES: ${{ steps.devices.outcome }}
+          E2E: ${{ steps.e2e.outcome }}
+        run: |
+          {
+            echo '### Hosted runner smoke (single VM, not thesis benchmark evidence)'
+            printf '| Check | Result |\n| --- | --- |\n'
+            printf '| Matching headers and module build | %s |\n' "$MODULES"
+            printf '| C++/BPF build and CTest | %s |\n' "$BUILD"
+            printf '| Modules loaded and devices verified | %s |\n' "$DEVICES"
+            printf '| 3 probes attached and real samples persisted | %s |\n' "$E2E"
+          } >> "$GITHUB_STEP_SUMMARY"
+          sudo -n rmmod cpu_stat_collector softirq_collector 2>/dev/null || true
+          test "$E2E" = success
