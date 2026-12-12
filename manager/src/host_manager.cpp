@@ -32,6 +32,7 @@
 
 #ifdef ENABLE_MYSQL
 #include <mysql/mysql.h>
+#include <mysql/errmsg.h>
 #endif
 
 namespace monitor {
@@ -256,9 +257,18 @@ const char* MYSQL_PASS = "monitor123";
 const char* MYSQL_DB = "monitor_db";
 
 MYSQL* mysql_conn = nullptr;
+std::chrono::steady_clock::time_point mysql_reconnect_after{};
+
+bool MysqlConnectionLost(unsigned error) {
+  return error == CR_SERVER_GONE_ERROR || error == CR_SERVER_LOST ||
+         error == CR_CONNECTION_ERROR;
+}
 
 MYSQL* GetMysqlConnection() {
   if (mysql_conn) return mysql_conn;
+  const auto now = std::chrono::steady_clock::now();
+  if (now < mysql_reconnect_after) return nullptr;
+  mysql_reconnect_after = now + std::chrono::seconds(1);
 
   mysql_conn = mysql_init(nullptr);
   if (!mysql_conn) {
@@ -1005,16 +1015,44 @@ bool HostManager::PersistTask(PersistenceTask task) {
   persistence_task_count_.fetch_add(1, std::memory_order_relaxed);
   bool success = true;
   std::int64_t diagnostic_persist_us = 0;
+  const auto save_incident = [this](const diagnostics::IncidentRecord& incident) {
+    std::uint64_t committed_id = 0;
+    const bool saved = diagnostic_persistence_.Save(incident, &committed_id);
+    if (saved) RememberCommittedIncidentId(incident.id, committed_id);
+    diagnostic_persistence_state_.RecordSave(incident.id, saved);
+    return saved;
+  };
   if (task.incident) {
     const auto diagnostic_start = std::chrono::steady_clock::now();
-    const bool persisted = diagnostic_persistence_.Save(*task.incident);
+    const bool persisted = save_incident(*task.incident);
     diagnostic_persist_us = perf::ElapsedUs(diagnostic_start);
     success = persisted && success;
-    diagnostic_persistence_state_.RecordSave(task.incident->id, persisted);
-    if (!persisted) {
+    if (persisted) {
+      incident_retry_.erase(task.incident->id);
+    } else {
+      constexpr std::size_t kMaxPendingSnapshots = 256;
+      if (diagnostic_persistence_.IsInitialized() &&
+          (incident_retry_.count(task.incident->id) ||
+           incident_retry_.size() < kMaxPendingSnapshots)) {
+        incident_retry_[task.incident->id] = *task.incident;
+      }
+      // If the buffer is full, the degraded latch remains set for that id;
+      // never declare SQL authoritative while a snapshot is unaccounted for.
       std::cerr << "ERROR: diagnostic persistence degraded; incident "
                 << task.incident->id << " remains available in memory"
                 << std::endl;
+    }
+  }
+
+  const auto retry_now = std::chrono::steady_clock::now();
+  if (!incident_retry_.empty() && retry_now >= next_incident_retry_) {
+    auto retry = incident_retry_.begin();
+    if (!task.incident || retry->first != task.incident->id) {
+      next_incident_retry_ = retry_now + std::chrono::seconds(1);
+      if (save_incident(retry->second)) {
+        std::clog << "DiagnosticPersistence: incident replayed id=" << retry->first << std::endl;
+        incident_retry_.erase(retry);
+      }
     }
   }
 
@@ -1103,6 +1141,66 @@ std::optional<diagnostics::IncidentRecord> HostManager::GetIncident(
 std::vector<diagnostics::IncidentRecord> HostManager::GetActiveIncidents(
     const std::string& server_name) const {
   return incident_store_.Active(server_name);
+}
+
+void HostManager::RememberCommittedIncidentId(std::uint64_t memory_id,
+                                                std::uint64_t sql_id) {
+  if (!sql_id || (sql_id & kMemoryIncidentIdBit)) return;
+  std::lock_guard<std::mutex> lock(incident_ids_mutex_);
+  if (const auto previous = sql_to_memory_.find(sql_id);
+      previous != sql_to_memory_.end() && previous->second != memory_id) {
+    // An unexpected DB id reuse is not an alias for either memory record.
+    return;
+  }
+  auto it = memory_to_sql_.find(memory_id);
+  if (it != memory_to_sql_.end()) {
+    if (it->second == sql_id) return;
+    sql_to_memory_.erase(it->second);
+  } else {
+    incident_id_order_.push_back(memory_id);
+  }
+  memory_to_sql_[memory_id] = sql_id;
+  sql_to_memory_[sql_id] = memory_id;
+  // The alias is also subject to IncidentStore retention at lookup time.
+  while (incident_id_order_.size() > 1024) {
+    const auto old = incident_id_order_.front();
+    incident_id_order_.pop_front();
+    const auto expired = memory_to_sql_.find(old);
+    if (expired != memory_to_sql_.end()) {
+      sql_to_memory_.erase(expired->second);
+      memory_to_sql_.erase(expired);
+    }
+  }
+}
+
+std::uint64_t HostManager::PublishIncidentId(std::uint64_t memory_id) const {
+  std::lock_guard<std::mutex> lock(incident_ids_mutex_);
+  const auto it = memory_to_sql_.find(memory_id);
+  return it == memory_to_sql_.end() ? kMemoryIncidentIdBit | memory_id : it->second;
+}
+
+std::optional<std::uint64_t> HostManager::ResolveSqlIncidentId(
+    std::uint64_t api_id) const {
+  if (!(api_id & kMemoryIncidentIdBit)) return api_id;
+  const auto memory_id = api_id & ~kMemoryIncidentIdBit;
+  std::lock_guard<std::mutex> lock(incident_ids_mutex_);
+  const auto it = memory_to_sql_.find(memory_id);
+  if (it == memory_to_sql_.end()) return std::nullopt;
+  return it->second;
+}
+
+std::optional<diagnostics::IncidentRecord> HostManager::GetIncidentForFallback(
+    std::uint64_t api_id) const {
+  std::uint64_t local_id = api_id & ~kMemoryIncidentIdBit;
+  if (!(api_id & kMemoryIncidentIdBit)) {
+    std::lock_guard<std::mutex> lock(incident_ids_mutex_);
+    const auto it = sql_to_memory_.find(api_id);
+    if (it == sql_to_memory_.end()) return std::nullopt;
+    local_id = it->second;
+  }
+  auto incident = incident_store_.Get(local_id);
+  if (incident) incident->id = api_id;
+  return incident;
 }
 
 ScoreResult HostManager::CalcResourceScore(
@@ -1253,6 +1351,9 @@ bool HostManager::WriteToMysql(
     mysql_trace.failed_stage = "begin";
     mysql_trace.error_snapshot.Capture(mysql_errno(conn), mysql_error(conn),
                                        mysql_sqlstate(conn));
+    if (MysqlConnectionLost(mysql_trace.error_snapshot.failed_errno)) {
+      CloseMysqlConnection();
+    }
     return false;
   }
   PersistenceHistory next_history = persistence_history_;
@@ -1264,6 +1365,9 @@ bool HostManager::WriteToMysql(
     const auto rollback_start = std::chrono::steady_clock::now();
     mysql_query(conn, "ROLLBACK");
     mysql_trace.rollback_us += perf::ElapsedUs(rollback_start);
+    if (MysqlConnectionLost(mysql_trace.error_snapshot.failed_errno)) {
+      CloseMysqlConnection();
+    }
     return false;
   };
 
