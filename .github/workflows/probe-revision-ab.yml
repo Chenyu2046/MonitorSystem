@@ -1,0 +1,103 @@
+name: KernScope matched Worker probe revision A/B
+on:
+  push:
+    branches: [bench/probe-incremental]
+    paths:
+      - .github/workflows/probe-revision-ab.yml
+      - benchmark/thesis/run-probe-revision-ab.sh
+permissions:
+  contents: read
+concurrency:
+  group: probe-incremental-ab
+  cancel-in-progress: true
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install known working bench dependencies
+        shell: bash
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          DEBIAN_FRONTEND=noninteractive sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends \
+            build-essential clang-18 cmake ninja-build pkg-config kmod libbpf-dev libelf-dev zlib1g-dev \
+            libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc libmysqlclient-dev stress-ng fio
+          if ! test -e "/lib/modules/$(uname -r)/build/Makefile"; then
+            sudo apt-get install -y --no-install-recommends "linux-headers-$(uname -r)"
+          fi
+          if ! command -v bpftool >/dev/null || ! bpftool version; then
+            sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)"
+          fi
+          test -r /sys/kernel/btf/vmlinux
+      - name: Build both Worker revisions and the shared Manager in Release
+        shell: bash
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/probe-baseline" e5dc4925a17ef0e84ac0e37ecccc6614b334093c
+          export CLANG=clang-18
+          cmake -S . -B "$RUNNER_TEMP/build-fixed" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DENABLE_EBPF=ON -DBUILD_MANAGER=ON -DENABLE_MYSQL=ON \
+            -DBUILD_BENCHMARK=OFF -DBUILD_TESTING=OFF
+          cmake -S "$RUNNER_TEMP/probe-baseline" -B "$RUNNER_TEMP/build-baseline" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DENABLE_EBPF=ON -DBUILD_MANAGER=OFF \
+            -DBUILD_BENCHMARK=OFF -DBUILD_TESTING=OFF
+          cmake --build "$RUNNER_TEMP/build-fixed" --target worker manager --parallel 2
+          cmake --build "$RUNNER_TEMP/build-baseline" --target worker --parallel 2
+          make -C worker/src/ebpf -j2 .output/tcp_diag.bpf.o .output/block_io_diag.bpf.o .output/sched_diag.bpf.o
+          make -C worker/src/kmod -j2
+          sudo insmod worker/src/kmod/softirq_collector.ko
+          sudo insmod worker/src/kmod/cpu_stat_collector.ko
+          sudo udevadm settle --timeout=10
+          test -c /dev/cpu_stat_monitor
+          test -c /dev/cpu_softirq_monitor
+      - name: Collect actual twelve-arm matched CPU and RSS evidence
+        shell: bash
+        run: |
+          bash -n benchmark/thesis/run-probe-revision-ab.sh
+          bash benchmark/thesis/run-probe-revision-ab.sh
+      - name: Exclude credentials, transient host IPs and local paths from artifact
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import ipaddress, os, pathlib, re, socket
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          src, dest = temp / "probe-ab-raw", temp / "probe-ab-publish"
+          if not src.exists():
+              raise SystemExit(0)
+          root = str(pathlib.Path.cwd())
+          ips = re.compile(r'(?<![\da-fA-F.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![\d.])')
+          macs = re.compile(r'\b(?:[A-Fa-f0-9]{2}:){5}[A-Fa-f0-9]{2}\b')
+          def replace(m):
+              ip = m.group()
+              try:
+                  ipaddress.IPv4Address(ip)
+              except ValueError:
+                  return ip
+              return ip if ip in {'127.0.0.1','0.0.0.0'} else 'REDACTED_IP'
+          for path in src.rglob("*"):
+              if path.is_symlink() or not path.is_file() or path.suffix not in {".txt",".csv",".json",".log",".tsv",".stdout",".stderr"}:
+                  continue
+              s = path.read_text(errors="replace")
+              for host in sorted({socket.gethostname(),socket.getfqdn()}, key=len, reverse=True):
+                  if host:
+                      s = s.replace(host, "kernscope-hosted")
+              s = s.replace(root, "<checkout>").replace(str(temp), "<runner-temp>")
+              s = macs.sub("REDACTED_MAC", ips.sub(replace, s))
+              target = dest / path.relative_to(src)
+              target.parent.mkdir(parents=True, exist_ok=True)
+              target.write_text(s)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-incremental-matched-worker-raw
+          path: ${{ runner.temp }}/probe-ab-publish/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Unload test modules
+        if: always()
+        run: sudo -n rmmod cpu_stat_collector softirq_collector 2>/dev/null || true
