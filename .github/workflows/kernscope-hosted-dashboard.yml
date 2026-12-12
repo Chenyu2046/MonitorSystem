@@ -115,7 +115,7 @@ jobs:
             ./build-hosted/manager/manager 127.0.0.1:50051 > "$my_dir/manager.log" 2>&1 &
           manager_pid=$!
           timeout 20 bash -c 'until (: >/dev/tcp/127.0.0.1/50051) 2>/dev/null; do sleep 1; done'
-          socat "UNIX-LISTEN:$my_dir/manager.sock,fork,mode=0600" "TCP:127.0.0.1:50051" &
+          socat "UNIX-LISTEN:$my_dir/manager.sock,fork,mode=0600" "TCP4:127.0.0.1:50051" &
           relay_pid=$!
           timeout 5 bash -c 'until test -S "$1"; do sleep .1; done' _ "$my_dir/manager.sock"
           # Give the real Worker a neutral hostname and no routable interfaces.
@@ -123,12 +123,15 @@ jobs:
           sudo ip netns add kernscope-evidence
           sudo ip -n kernscope-evidence link set lo up
           # The real network collector needs a non-loopback link. Both ends
-          # stay in this namespace, with no IPv4 address or outside peer.
+          # stay in this namespace, with no outside peer. A TEST-NET address
+          # keeps IPv4 resolver AI_ADDRCONFIG usable; HostInfo skips veth.
           sudo ip -n kernscope-evidence link add veth-ks0 type veth peer name veth-ks1
           sudo ip -n kernscope-evidence link set veth-ks0 up
           sudo ip -n kernscope-evidence link set veth-ks1 up
+          sudo ip -n kernscope-evidence addr add 192.0.2.10/32 dev veth-ks0
           sudo ip netns exec kernscope-evidence socat \
-            "TCP-LISTEN:50051,bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:$my_dir/manager.sock" &
+            "TCP4-LISTEN:50051,bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:$my_dir/manager.sock" &
+          timeout 10 sudo ip netns exec kernscope-evidence bash -c 'until (: >/dev/tcp/127.0.0.1/50051) 2>/dev/null; do sleep 1; done'
           sudo ip netns exec kernscope-evidence unshare --uts bash -c '
             hostname kernscope-lab
             exec env KERNSCOPE_PROBE_MODE=adaptive KERNSCOPE_DIAGNOSTIC_LOG=1 \
