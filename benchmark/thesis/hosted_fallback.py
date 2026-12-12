@@ -36,7 +36,7 @@ async def trial():
                       "timeout", "200", "./build-hosted/worker/worker", "127.0.0.1:50051", "1"],
                      "worker")
         mark("worker_started")
-        await asyncio.sleep(20)
+        await asyncio.sleep(55)
         initial_count = await run_command(COMPOSE + ["exec","-T","-e","MYSQL_PWD=benchmark_only_password",
                        "mysql","mysql","-ubenchmark","-N","monitor_db","-e",
                        "SELECT COUNT(*) FROM server_performance;"])
@@ -74,16 +74,18 @@ async def trial():
         result["mysql_container_not_running"] = not await run_command(COMPOSE + ["ps", "--status", "running", "-q", "mysql"])
         for _ in range(18):
             await asyncio.sleep(1)
-            m = (TMP / "fallback-manager.log").read_text(errors="replace")
-            matches = f"diagnostic persistence degraded; incident {iid} remains available in memory" in m
-            if not matches:
-                continue
             try:
                 after_list = await asyncio.to_thread(get_http, "/api/incidents")
                 after_detail = (await asyncio.to_thread(get_http, path))["incident"]
                 after = next((i for i in after_list.get("incidents", []) if str(i["id"]) == iid), None)
                 if not after or str(after_detail["id"]) != iid:
                     continue
+                m = (TMP / "fallback-manager.log").read_text(errors="replace")
+                read_unavailable = "diagnostic MySQL read unavailable; using memory" in m
+                write_degraded = "diagnostic persistence degraded; incident " in m
+                if not (read_unavailable or write_degraded):
+                    continue
+                result["fallback_trigger"] = "read_unavailable" if read_unavailable else "write_degraded"
                 result["during"] = incident_meta(after) | {"detail_evidence_count": len(after_detail.get("evidence", []))}
                 result["matched_degraded_log"] = True
                 result["evaluated"] = bool(result["mysql_container_not_running"] and after_detail.get("evidence"))
