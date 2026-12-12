@@ -99,7 +99,7 @@ jobs:
                   return ip
               return ip if ip in keep_ips else 'REDACTED_IP'
           for path in src.rglob("*"):
-              if path.is_symlink() or not path.is_file() or path.suffix not in {".txt",".csv",".json",".log",".tsv"}:
+              if path.is_symlink() or not path.is_file() or path.suffix not in {".txt",".csv",".json",".log",".tsv",".stdout",".stderr"}:
                   continue
               s = path.read_text(errors="replace")
               for hostname in sorted(hostnames, key=len, reverse=True):
@@ -111,6 +111,24 @@ jobs:
               target.parent.mkdir(parents=True, exist_ok=True)
               target.write_text(s)
           (dest / "publication.txt").write_text("Real observed text evidence; dynamic runner host/address and path labels replaced. Publication excludes credentials and machine-private binaries.\n")
+          import json
+          counts = {}
+          for p in sorted(dest.glob("fault-*/diagnosis/summary.json")):
+              d = json.loads(p.read_text())
+              counts[p.parents[1].name] = {k: d.get(k) for k in (
+                  "status","covered_samples","paired_samples","static","statistical","states",
+                  "back_to_normal_sec","root_causes","root_cause_hit","phase_health")}
+          overview = dest / "overview.json"
+          status = (dest / "status.tsv").read_text() if (dest / "status.tsv").exists() else ""
+          results = {"status": status, "diagnostic": counts,
+                     "overhead": json.loads(overview.read_text())["overhead"] if overview.exists() else []}
+          print("KERN_SCOPE_TRIAL_RESULTS " + json.dumps(results, separators=(",", ":"), ensure_ascii=True))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("### KernScope same-VM thesis trials\n\n")
+              f.write("Raw samples and workload logs are archived under **kernscope-hosted-evidence**. ")
+              f.write("Isolated veth is not physical inter-host bandwidth.\n\n" + "\n".join(
+                      f"- {name}: {data['status']}, {data['paired_samples']} paired samples"
+                      for name, data in counts.items()) + "\n")
           PY
       - uses: actions/upload-artifact@v4
         if: always()
