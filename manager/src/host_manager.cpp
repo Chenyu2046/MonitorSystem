@@ -1584,7 +1584,7 @@ bool HostManager::WriteToMysql(
 
     std::ostringstream oss;
     oss << "INSERT INTO server_disk_detail "
-        << "(server_name, disk_name, reads, writes, sectors_read, "
+        << "(server_name, disk_name, `reads`, `writes`, sectors_read, "
            "sectors_written, "
         << "read_time_ms, write_time_ms, io_in_progress, io_time_ms, "
            "weighted_io_time_ms, "
