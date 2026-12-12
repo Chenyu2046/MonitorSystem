@@ -70,7 +70,8 @@ def events(path):
         pairs = dict(re.findall(r" (\w+)=([^\s]+)", fields))
         rows.append(dict(event=name, utc_ms=int(ts), seq=int(seq), state=pairs.get("state", ""),
                          result=pairs.get("result", ""), queue_depth=pairs.get("queue_depth", ""),
-                         retries=pairs.get("retry_count", "")))
+                         retries=pairs.get("retry_count", ""), queue_priority=pairs.get("queue_priority", ""),
+                         queue_dropped_total=pairs.get("queue_dropped_total", "")))
     return rows
 
 def summarize(rows):
@@ -86,6 +87,7 @@ def summarize(rows):
     finals = {r["seq"]: r["result"] for r in rows if r["event"] == "rpc_total"}
     results = collections.Counter()
     by_state = collections.defaultdict(collections.Counter)
+    by_priority = collections.defaultdict(collections.Counter)
     cutoff = EVENTS.get("worker_before_stop", 0)
     # Only label missing enqueued items as evicted after newer samples are
     # confirmed sent after restoration. An undrained tail is not a loss.
@@ -102,12 +104,15 @@ def summarize(rows):
             kind = "unclassified"
         results[kind] += 1
         by_state[r["state"]][kind] += 1
+        by_priority[{"0":"ordinary","1":"diagnostic"}.get(r["queue_priority"],"unknown")][kind] += 1
     return {"evaluated": True, "duration_ms": restored-cut,
             "recovery_ms": min(after)-restored if after else None,
             "first_success_excludes_inflight_first_second": True,
             "successes_during_cut_after_grace": len(forbidden),
             "cut_sample_count": len(cohort), "cut_sample_outcomes": dict(results),
-            "cut_sample_outcomes_by_state_not_exact_priority": {k: dict(v) for k,v in by_state.items()},
+            "cut_sample_outcomes_by_state": {k: dict(v) for k,v in by_state.items()},
+            "cut_sample_outcomes_by_queue_priority": {k: dict(v) for k,v in by_priority.items()},
+            "all_samples_final_queue_dropped_total": max((int(r["queue_dropped_total"]) for r in rows if r["queue_dropped_total"].isdigit()), default=None),
             "max_observed_queue_depth_after_pop": max((int(r["queue_depth"]) for r in rows if r["queue_depth"].isdigit()), default=0)}
 
 def get_http(path):
@@ -177,14 +182,15 @@ async def main():
         server = await asyncio.start_server(proxy.accept, "127.0.0.1", 55051)
         async with server:
             await launch(["sudo", "-n", "env", "MONITOR_PERF_TRACE=1", "KERNSCOPE_DIAGNOSTIC_LOG=1",
-                          "KERNSCOPE_NORMAL_INTERVAL_MS=250", "KERNSCOPE_SUSPECT_INTERVAL_MS=250",
-                          "KERNSCOPE_DIAGNOSTIC_INTERVAL_MS=250", "KERNSCOPE_COOLDOWN_SEC=8",
+                          "KERNSCOPE_NORMAL_INTERVAL_MS=1000", "KERNSCOPE_SUSPECT_INTERVAL_MS=1000",
+                          "KERNSCOPE_DIAGNOSTIC_INTERVAL_MS=1000", "KERNSCOPE_COOLDOWN_SEC=8",
+                          "KERNSCOPE_BENCH_SENDER_MAX_QUEUE_ITEMS=8",
                           "timeout", "200", "./build-hosted/worker/worker", "127.0.0.1:55051", "1"],
                          worker_path)
             mark("worker_start")
             await asyncio.sleep(14)
             if not any(r["event"] == "rpc_total" and r["result"] == "success" for r in events(worker_path)):
-                raise RuntimeError("no healthy Worker RPC before link fault")
+                raise RuntimeError("no healthy Worker RPC before link fault; Worker running=" + str(pids[-1].returncode is None))
             baseline = await asyncio.to_thread(get_http, "/api/incidents")
             baseline_ids = {i["id"] for i in baseline.get("incidents", [])}
             proxy.disconnect()
@@ -263,13 +269,13 @@ async def main():
         rows = events(worker_path) if worker_path.exists() else []
         outcome.update(events_utc_ms=EVENTS, link=summarize(rows), error=error,
                        topology="same hosted VM; Worker-only loopback TCP proxy; not a full machine/network outage",
-                       worker_intervals_ms=250, configured_queue_limit_items=32,
+                       worker_intervals_ms=1000, configured_queue_limit_items=8,
                        commands={"link": "close existing proxy flows, blackhole new flows for 30 s",
                                  "cpu": "stress-ng --cpu min(4,nproc) --timeout 65s",
                                  "db": "docker compose -p kernscope-recovery stop -t 3 mysql"})
         (OUT/"summary.json").write_text(json.dumps(outcome, indent=2) + "\n")
         with (OUT/"worker_trace.csv").open("w") as output:
-            fieldnames = ["event", "utc_ms", "seq", "state", "result", "queue_depth", "retries"]
+            fieldnames = ["event", "utc_ms", "seq", "state", "result", "queue_depth", "retries", "queue_priority", "queue_dropped_total"]
             w = csv.DictWriter(output, fieldnames)
             w.writeheader()
             w.writerows(rows)
