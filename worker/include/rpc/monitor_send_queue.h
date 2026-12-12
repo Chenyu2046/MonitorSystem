@@ -48,6 +48,8 @@ class MonitorSendQueue {
   std::size_t size() const;
   std::size_t bytes() const;
   std::uint64_t dropped_count() const;
+  /** @brief Classify an item with the same predicate as Push(). */
+  static bool IsPriority(const monitor::proto::MonitorInfo& info);
 
  private:
   /** @brief 队列项及其序列化大小、诊断优先级标记。 */
@@ -58,7 +60,6 @@ class MonitorSendQueue {
     std::chrono::steady_clock::time_point enqueued_at;
   };
 
-  static bool IsPriority(const monitor::proto::MonitorInfo& info);
   bool HasCapacity(std::size_t bytes) const;
   bool DropOldestBaseMetric();
 
