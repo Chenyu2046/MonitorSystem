@@ -5,7 +5,6 @@ on:
     branches: [bench/thesis-evidence]
     paths:
       - '.github/workflows/kernscope-hosted-thesis.yml'
-      - 'benchmark/thesis/run-hosted-lab.sh'
 
 permissions:
   contents: read
@@ -57,7 +56,8 @@ jobs:
             -DBUILD_BENCHMARK=OFF -DENABLE_EBPF=ON -DCMAKE_BUILD_TYPE=Debug
           cmake --build build-hosted --parallel 2
           make -C worker/src/ebpf -j2 \
-            .output/tcp_diag.bpf.o .output/block_io_diag.bpf.o .output/sched_diag.bpf.o
+            .output/tcp_diag.bpf.o .output/block_io_diag.bpf.o .output/sched_diag.bpf.o \
+            .output/oncpu_profile.bpf.o .output/offcpu_profile.bpf.o
           ctest --test-dir build-hosted --output-on-failure
       - name: Verify both kernel devices
         id: devices
@@ -73,7 +73,9 @@ jobs:
       - name: Run bounded real Worker experiment matrix
         env:
           DEBIAN_FRONTEND: noninteractive
-        run: bash benchmark/thesis/run-hosted-lab.sh
+        run: |
+          bash -n benchmark/thesis/run-hosted-lab.sh
+          bash benchmark/thesis/run-hosted-lab.sh
       - name: Prepare sanitized evidence for this public repository
         if: always()
         shell: bash
