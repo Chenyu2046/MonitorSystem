@@ -3,14 +3,16 @@ name: KernScope hosted runner smoke
 on:
   push:
     branches: [bench/thesis-evidence]
-    paths: ['.github/workflows/kernscope-hosted-smoke.yml']
+    paths:
+      - '.github/workflows/kernscope-hosted-smoke.yml'
+      - 'worker/src/kmod/**'
 
 permissions:
   contents: read
 
 concurrency:
   group: kernscope-hosted-smoke
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   smoke:
@@ -35,7 +37,6 @@ jobs:
             protobuf-compiler protobuf-compiler-grpc libmysqlclient-dev
       - name: Check matching kernel headers and compile modules
         id: modules
-        continue-on-error: true
         shell: bash
         run: |
           if ! test -e "/lib/modules/$(uname -r)/build/Makefile"; then
@@ -44,7 +45,7 @@ jobs:
           make -C worker/src/kmod -j2
       - name: Build native Worker, Manager and unit tests with eBPF
         id: build
-        continue-on-error: true
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           test -r /sys/kernel/btf/vmlinux
@@ -61,7 +62,6 @@ jobs:
       - name: Verify both kernel devices
         id: devices
         if: steps.modules.outcome == 'success'
-        continue-on-error: true
         shell: bash
         run: |
           sudo insmod worker/src/kmod/softirq_collector.ko
@@ -73,7 +73,6 @@ jobs:
       - name: Verify actual eBPF attachment and MySQL persistence
         id: e2e
         if: steps.build.outcome == 'success' && steps.devices.outcome == 'success'
-        continue-on-error: true
         shell: bash
         run: |
           compose=(docker compose -p kernscope-smoke -f docker-compose.benchmark.yml -f "$RUNNER_TEMP/compose-smoke.yml")
