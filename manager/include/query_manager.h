@@ -245,6 +245,17 @@ struct SoftIrqDetailRecord {
  * 每个查询在 mtx_ 内使用当前连接；MySQL 未启用/未初始化时返回空结果。
  * 该类只负责历史查询，不替代 HostManager 的内存实时查询 fallback。
  */
+// nullopt means an unavailable/failed SQL read; an engaged empty value is
+// authoritative and must not fall back to stale process memory.
+struct IncidentPage {
+  std::vector<diagnostics::IncidentRecord> records;
+  int total_count = 0;
+};
+
+struct IncidentDetail {
+  std::optional<diagnostics::IncidentRecord> record;
+};
+
 class QueryManager {
  public:
   QueryManager();
@@ -311,15 +322,15 @@ class QueryManager {
       int page_size, int* total_count);
 
   /** @brief 查询持久化 incident，并可按根因/严重度过滤分页。 */
-  std::vector<diagnostics::IncidentRecord> QueryIncidents(
+  std::optional<IncidentPage> QueryIncidents(
       const std::string& server_name, const TimeRange& time_range,
       const std::string& root_cause, const std::string& severity, int page,
-      int page_size, int* total_count);
+      int page_size);
   /** @brief 按 incident id 查询主记录及 detail。 */
-  std::optional<diagnostics::IncidentRecord> QueryIncident(
+  std::optional<IncidentDetail> QueryIncident(
       std::uint64_t incident_id);
   /** @brief 查询当前 active incident。 */
-  std::vector<diagnostics::IncidentRecord> QueryActiveIncidents(
+  std::optional<std::vector<diagnostics::IncidentRecord>> QueryActiveIncidents(
       const std::string& server_name);
 
  private:
@@ -333,12 +344,17 @@ class QueryManager {
   int GetTotalCount(const std::string& count_sql);
 
 #ifdef ENABLE_MYSQL
-  void LoadIncidentDetails(
+  bool ConnectLocked(bool validate_schema);
+  bool EnsureIncidentConnectionLocked();
+  void IncidentReadFailedLocked();
+  bool LoadIncidentDetails(
       std::vector<diagnostics::IncidentRecord>* incidents);
 #endif
 
 #ifdef ENABLE_MYSQL
   MYSQL* conn_ = nullptr;
+  std::string host_, user_, password_, database_;
+  std::chrono::steady_clock::time_point reconnect_at_{};
 #endif
   std::mutex mtx_;
   bool initialized_ = false;
