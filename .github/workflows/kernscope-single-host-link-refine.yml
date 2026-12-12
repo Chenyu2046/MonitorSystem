@@ -1,0 +1,48 @@
+name: KernScope refine one-host stock queue boundary
+
+on:
+  push:
+    branches: [bench/single-host-link-refine]
+    paths:
+      - '.github/workflows/kernscope-single-host-link-refine.yml'
+      - 'benchmark/thesis/single_host_link.*'
+permissions:
+  contents: read
+concurrency:
+  group: kernscope-single-host-link-refine
+  cancel-in-progress: false
+
+jobs:
+  link:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build native Release test binaries
+        shell: bash
+        run: |
+          mkdir -p .single-host-evidence
+          git rev-parse HEAD >.single-host-evidence/commit.txt
+          sudo -n apt-get -o Acquire::Retries=3 update
+          sudo -n apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config kmod iproute2 iptables iperf3 \
+            libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc libmysqlclient-dev
+          bash -n benchmark/thesis/single_host_link.sh
+          python3 -m py_compile benchmark/thesis/single_host_link.py
+          cmake -S . -B build-link -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF -DBUILD_MANAGER=ON -DBUILD_BENCHMARK=ON -DENABLE_EBPF=OFF -DENABLE_MYSQL=ON
+          cmake --build build-link --target manager push_benchmark --parallel 3
+      - name: Refine the rejection interval at five capped rates
+        shell: bash
+        run: bash benchmark/thesis/single_host_link.sh
+      - name: Preserve raw results even when a case fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernscope-single-host-boundary-evidence
+          path: .single-host-evidence
+          include-hidden-files: true
+          retention-days: 14
+          if-no-files-found: error
