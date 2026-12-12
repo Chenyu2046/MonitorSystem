@@ -17,7 +17,7 @@ services:
 YAML
 stop_worker() {
   if test -s "$work/worker.pid"; then
-    sudo -n kill -TERM "$(cat "$work/worker.pid")" 2>/dev/null || true
+    sudo -n kill -TERM "$(sudo -n cat "$work/worker.pid")" 2>/dev/null || true
     if [[ -n "${worker_job:-}" ]]; then wait "$worker_job" || true; fi
     rm -f "$work/worker.pid"
   fi
@@ -78,7 +78,7 @@ start_worker() {
     worker "$work/worker.pid" ./build-hosted/worker/worker 127.0.0.1:50051 1 > "$log" 2>&1 &
   worker_job=$!
   for i in {1..50}; do
-    if test -s "$work/worker.pid" && sudo -n kill -0 "$(cat "$work/worker.pid")" 2>/dev/null; then return; fi
+    if test -s "$work/worker.pid" && sudo -n kill -0 "$(sudo -n cat "$work/worker.pid")" 2>/dev/null; then return; fi
     sleep 0.2
   done
   return 1
@@ -116,7 +116,7 @@ for case in normal cpu memory disk network; do
   esac
   start_manager "$trial"
   start_worker "$out/$trial-worker.log" adaptive 0
-  pid="$(cat "$work/worker.pid")"
+  pid="$(sudo -n cat "$work/worker.pid")"
   w=0; r=NA
   python3 benchmark/thesis/workload.py --lab --scenario "$case" --mode adaptive --worker-pid "$pid" \
     "${bounds[@]}" "${options[@]}" --out "$out/$trial" > "$out/$trial-workload.log" 2>&1 || w=$?
@@ -161,7 +161,7 @@ for rep in 1 2 3; do
     trial="ab-$rep-$mode"
     start_worker "$out/$trial-worker.log" "$mode" 1
     sleep 12
-    pid="$(cat "$work/worker.pid")"
+    pid="$(sudo -n cat "$work/worker.pid")"
     w=0
     python3 benchmark/thesis/workload.py --lab --scenario cpu --mode "$mode" --worker-pid "$pid" \
       --baseline 18 --fault 25 --recovery 15 --cpu-workers 2 --out "$out/$trial" > "$out/$trial-workload.log" 2>&1 || w=$?
