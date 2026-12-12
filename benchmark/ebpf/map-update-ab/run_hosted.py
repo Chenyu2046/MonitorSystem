@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import statistics
 import subprocess
+import tempfile
 import time
 
 LEFT, RIGHT = "kernmap-tx", "kernmap-rx"
@@ -110,8 +111,7 @@ def snapshot(program, idx, reader):
 
 
 def flow(run, name, streams, seconds):
-    target = run / (name + "-server.json")
-    with target.open("w", encoding="utf-8") as log:
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as log:
         server = subprocess.Popen(["ip", "netns", "exec", RIGHT, "iperf3", "-s", "-1",
                                    "-B", IP, "-p", PORT, "-J"],
                                   stdout=log, stderr=subprocess.STDOUT)
@@ -126,19 +126,14 @@ def flow(run, name, streams, seconds):
             dump(run / (name + "-client.json"), client_data)
             if server.wait(timeout=10) != 0:
                 raise RuntimeError("iperf3 server failed")
-            if "error" in client_data:
+            log.seek(0)
+            server_data = json.load(log)
+            server_data.pop("system_info", None)
+            dump(run / (name + "-server.json"), server_data)
+            if "error" in client_data or "error" in server_data:
                 raise RuntimeError("iperf3 reported an error")
         finally:
             stop(server)
-    try:
-        server_data = json.loads(target.read_text())
-    except (OSError, json.JSONDecodeError):
-        target.unlink(missing_ok=True)
-        raise RuntimeError("iperf3 server did not produce complete JSON") from None
-    server_data.pop("system_info", None)
-    dump(target, server_data)
-    if "error" in server_data:
-        raise RuntimeError("iperf3 reported an error")
 
 
 def single(out, bins, reader, idx, streams, trial, variant):
