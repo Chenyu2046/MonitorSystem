@@ -1,0 +1,150 @@
+name: KernScope single hosted DeepSeek comparison
+
+# Adding/editing recipe code never starts model requests. Only an explicitly
+# reviewed activation marker on the lab branch can start the one-shot job.
+on:
+  push:
+    branches: [bench/thesis-evidence]
+    paths:
+      - 'benchmark/thesis/activate-hosted-ai.once'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernscope-hosted-ai
+  cancel-in-progress: false
+
+jobs:
+  ai:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Validate one-shot activation
+        shell: bash
+        run: |
+          test "$(cat benchmark/thesis/activate-hosted-ai.once)" = "approve-kernscope-one-deepseek-ab"
+          openssl version
+      - name: Prepare images and compile the real Worker, Manager and kernel modules
+        shell: bash
+        run: |
+          sudo -n true
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            build-essential clang-18 cmake ninja-build pkg-config kmod \
+            libbpf-dev libelf-dev zlib1g-dev libgrpc++-dev libprotobuf-dev \
+            protobuf-compiler protobuf-compiler-grpc libmysqlclient-dev stress-ng curl iproute2
+          if ! test -e "/lib/modules/$(uname -r)/build/Makefile"; then
+            sudo apt-get install -y --no-install-recommends "linux-headers-$(uname -r)"
+          fi
+          test -r /sys/kernel/btf/vmlinux
+          if ! command -v bpftool >/dev/null || ! bpftool version; then
+            sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)"
+          fi
+          export CLANG=clang-18
+          cmake -S . -B build-hosted -G Ninja -DBUILD_MANAGER=ON -DENABLE_MYSQL=ON \
+            -DBUILD_BENCHMARK=OFF -DENABLE_EBPF=ON -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build-hosted --target manager worker --parallel 2
+          make -C worker/src/ebpf -j2 \
+            .output/tcp_diag.bpf.o .output/block_io_diag.bpf.o .output/sched_diag.bpf.o \
+            .output/oncpu_profile.bpf.o .output/offcpu_profile.bpf.o
+          make -C worker/src/kmod -j2
+          sudo insmod worker/src/kmod/softirq_collector.ko
+          sudo insmod worker/src/kmod/cpu_stat_collector.ko
+          sudo udevadm settle --timeout=10
+          test -c /dev/cpu_stat_monitor
+          test -c /dev/cpu_softirq_monitor
+      - name: Observe bounded CPU fault with the model key absent
+        shell: bash
+        run: |
+          umask 077
+          set -Eeuo pipefail
+          stage="$RUNNER_TEMP/kernscope-ai-stage"
+          env -u DEEPSEEK_API_KEY KERNSCOPE_HOSTED_AI_STAGE=1 \
+            bash benchmark/thesis/run-hosted-lab.sh >"$RUNNER_TEMP/kernscope-ai-stage.log" 2>&1 &
+          supervisor=$!
+          for ((i=0; i<375; i++)); do
+            if test -f "$stage/ready"; then
+              printf '%s\n' "$supervisor" >"$stage/supervisor.pid"
+              echo "The real Worker trial staged; the live Manager is available."
+              exit 0
+            fi
+            kill -0 "$supervisor" 2>/dev/null || break
+            sleep 1
+          done
+          kill -TERM "$supervisor" 2>/dev/null || true
+          echo "::error::No live Manager with a validated CPU trial was staged. No model call was made."
+          exit 1
+      - name: Run a single authorized paired comparison against the live Manager
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        shell: bash
+        run: bash benchmark/thesis/run-hosted-ai.sh
+      - name: Encrypt only the comparison result
+        if: always()
+        shell: bash
+        run: |
+          umask 077
+          set -Eeuo pipefail
+          stage="$RUNNER_TEMP/kernscope-ai-stage"
+          result="$stage/deepseek-ab.json"
+          test -s "$result" || exit 0
+          mkdir -m 0700 "$RUNNER_TEMP/kernscope-ai-encrypted"
+          cert="$RUNNER_TEMP/kernscope-ai-recipient.pem"
+          cat >"$cert" <<'PEM'
+          -----BEGIN CERTIFICATE-----
+          MIIEOTCCAqGgAwIBAgIUZk/BlpcBZUgk4bD635u0EjkBal0wDQYJKoZIhvcNAQEL
+          BQAwLDEqMCgGA1UEAwwhS2VyblNjb3BlIHByaXZhdGUgdGhlc2lzIGV2aWRlbmNl
+          MB4XDTI2MTIxMjE2MTI0MVoXDTI3MDEwMjE2MTI0MVowLDEqMCgGA1UEAwwhS2Vy
+          blNjb3BlIHByaXZhdGUgdGhlc2lzIGV2aWRlbmNlMIIBojANBgkqhkiG9w0BAQEF
+          AAOCAY8AMIIBigKCAYEAmni6L8Aq2k1mJFJAk1gFU5NlVjWjBA50wqcfb3XtVpKf
+          6ZzMFwZ8IX6eEp2aISSIfZ/wIr+alk4+NifaHlCkKnWASfzrBxLjfSnXqFETC9vw
+          BBWTwWFGiHIGFaJDb2i9tL4XBU9uStylCGxvG/jsCtrGWFlJv0cq91mwyj0l2Qnj
+          XiQaE9vIYTBV3ii2zrq6/g2eSwb1JbEsgwFfbnViemD3T+AvOTmHlRQWDYBghHLG
+          ns16xtsLwQUoFcHOqgYuFq06Pl3IUprw80MSaffrO3zAlxKzawKqnmKa4BaDLcv3
+          lsNue+7poc+S1lxdEp54WE8y10M4SIr+bxsfnGPcKgS5zY7wd0PNWu55/HYvLBm7
+          pLWUjvcTw7pwN8LI2qAnvQBO+jmy1SGq756VzxOO51qsFwDEoZGsDwpaBahKFlP/
+          VyBU4o3BKrTIIaXM6wrQMGSpvpUPp+FNWbo/SxA5IeNMW8FsXdPrvjTV++fZ2oAz
+          ojbCkZI2qaTP7FkFwyQPAgMBAAGjUzBRMB0GA1UdDgQWBBThjb7ZWrnT9676tVjg
+          2DmHLnHdijAfBgNVHSMEGDAWgBThjb7ZWrnT9676tVjg2DmHLnHdijAPBgNVHRMB
+          Af8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBgQBIdJ6beTsAuSyRJAldueWAMph/
+          qI0pw0ppNZaFmGAK9olzKc3nvgxDX7RVY/+nFdM1uwMZlKwte3CVSZhEd4cK85bR
+          PSyf4bNdI/fr5bZV/gTjOa7o4NYgDfFIefZNQCH5ZYfW+Q9CYxlPYe6ZCopyiHSs
+          w6qWJVZnsgns9cFoGSPAjyeGuoPXa56ZAFEkf2IUodfsnjGVoBYe7NgLcf7ixvN8
+          6PwxI1YANWklNpkXhwaBKYD4vOcxS6x5K+ysQk/qhRa3R/OpDSVwSslo1AD3shlz
+          OAGyHY47L8lmJQCkW44puhOtjKrbd31AwqLWjK/I2S+3fOEUdKuK0kUMcwWVG5aR
+          TAK1kCC5gLVNJ+fWVp2uSMnUTT6dI9J/s0PuzIANV3bs+NOQRp5FZPDwuB8lKZ8G
+          D6Xuo0sKceoQWEbjDTDeUJngZ4fSvHqYz3pRcY0HG5l5YiB99wVfAx5YL11iPquN
+          W5jcMoSzgIHldYGbTsPeqwKH85peMF+TyvGHC7k=
+          -----END CERTIFICATE-----
+          PEM
+          openssl cms -encrypt -binary -aes256 -in "$result" -outform DER \
+            -out "$RUNNER_TEMP/kernscope-ai-encrypted/deepseek-ab.cms" "$cert"
+          rm -f -- "$result"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kernscope-deepseek-ab-encrypted
+          path: ${{ runner.temp }}/kernscope-ai-encrypted/deepseek-ab.cms
+          retention-days: 3
+          if-no-files-found: ignore
+      - name: Clean up live experiment
+        if: always()
+        shell: bash
+        run: |
+          stage="$RUNNER_TEMP/kernscope-ai-stage"
+          if test -d "$stage"; then
+            touch "$stage/done"
+            if test -s "$stage/supervisor.pid"; then
+              supervisor="$(cat "$stage/supervisor.pid")"
+              for ((i=0; i<15; i++)); do
+                kill -0 "$supervisor" 2>/dev/null || break
+                sleep 1
+              done
+            fi
+          fi
+          sudo -n rmmod cpu_stat_collector softirq_collector 2>/dev/null || true

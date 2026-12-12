@@ -57,7 +57,7 @@ function validateAlert(raw, host, id) {
   if (!(op === "gt" ? v > t : op === "gte" ? v >= t : op === "lt" ? v < t : v <= t))
     throw new Error("The observed value did not trigger the specified threshold.");
   // Host and episode ID stay in metadata; the model gets a lab pseudonym, not private hostname.
-  return {host: "lab-worker", timestamp_utc: raw.timestamp_utc, metric: raw.metric,
+  return {host: "lab-worker", metric: raw.metric,
     observed: v, operator: op, threshold: t};
 }
 
@@ -81,14 +81,17 @@ function snapshot(incident, host, id) {
       !(Number(incident.start_time_ms) > 0))
     throw new Error("Wait for the real lab incident to close before running the comparison.");
   // Do not send unrestricted process names, stack strings, IPs, or free-text diagnostics.
-  const tag = value => /^[a-z0-9_.:-]{1,100}$/i.test(String(value || "")) ? String(value) : "";
   const kernelTypes = new Set(["tcp_retrans", "bpf_block_latency", "scheduler_switches",
     "scheduler_wakeups", "oncpu_stack", "offcpu_stack", "lock_wait_stack"]);
   const sources = new Set(["MonitorInfo.cpu_stat", "MonitorInfo.cpu_load",
     "MonitorInfo.disk_info", "MonitorInfo.net_info", "MonitorInfo.soft_irq",
     "MonitorInfo.mem_info", "DiagnosticSnapshot", "DiagnosticSnapshot.block_io",
     "DiagnosticSnapshot.scheduler", "DiagnosticSnapshot.probe_status", "HealthScoreEngine"]);
-  const rows = (incident.evidence || []).filter(e => sources.has(e.source) && tag(e.type) &&
+  const types = new Set([...kernelTypes, "cpu_usage", "run_queue", "io_wait", "disk_util",
+    "disk_latency", "net_pps", "softirq_net_rx", "memory_available", "health_anomaly_signal",
+    "health_cpu_signal", "health_memory_signal", "health_disk_signal", "health_network_signal",
+    "health_scheduler_signal"]);
+  const rows = (incident.evidence || []).filter(e => sources.has(e.source) && types.has(e.type) &&
     Number.isFinite(e.value) && /^\d+$/.test(String(e.timestamp_ms || "")) &&
     Number(e.timestamp_ms) > 0);
   const isKernel = e => e.source.startsWith("DiagnosticSnapshot") && kernelTypes.has(e.type);
@@ -97,11 +100,11 @@ function snapshot(incident, host, id) {
   const units = new Set(["%", "pkt/s", "KiB/s", "MiB/s", "GiB", "MiB", "ns", "us", "ms",
     "s", "count", "samples", "events", "errno"]);
   const evidence = [...kernelRows, ...rows.filter(e => !isKernel(e))].slice(0, 40).map((e, i) => ({
-    id: "evidence-" + (i+1), type: tag(e.type), value: e.value,
-    timestamp_ms: String(e.timestamp_ms), unit: units.has(e.unit) ? e.unit : tag(e.unit), source: e.source
+    id: "evidence-" + (i+1), type: e.type, value: e.value,
+    elapsed_from_incident_start_ms: Number(e.timestamp_ms) - Number(incident.start_time_ms),
+    unit: units.has(e.unit) ? e.unit : null, source: e.source
   }));
-  return {state: tag(incident.state), severity: tag(incident.severity),
-    start_time_ms: String(incident.start_time_ms), end_time_ms: String(incident.end_time_ms), evidence};
+  return {incident_duration_ms: Number(incident.end_time_ms) - Number(incident.start_time_ms), evidence};
 }
 
 function createQuery(manager) {
@@ -199,15 +202,24 @@ async function main(argv) {
   fs.accessSync(path.dirname(path.resolve(opts.out)), fs.constants.W_OK);
   const rawAlert = fs.readFileSync(opts.alertFile, "utf8");
   if (Buffer.byteLength(rawAlert) > 16384) throw new Error("Alert JSON exceeds 16 KiB.");
-  const alert = sanitize(validateAlert(JSON.parse(rawAlert), opts.host, opts.id), secret);
+  const parsedAlert = JSON.parse(rawAlert);
+  const alert = sanitize(validateAlert(parsedAlert, opts.host, opts.id), secret);
   const query = createQuery(opts.manager);
   const report = {schema_version: 1, started_at_utc: new Date().toISOString(),
     server_name: opts.host, incident_id: opts.id, model_provider: "DeepSeek",
-    data_source: "explicitly-authorized-lab-incident", status: "started", arms: {}};
+    data_source: "explicitly-authorized-lab-incident", alert_observed_at_utc: parsedAlert.timestamp_utc,
+    status: "started", arms: {}};
   let output;
   try {
     output = fs.openSync(opts.out, "wx", 0o600);
-    const getEvidence = async () => snapshot(await query.get(opts.id), opts.host, opts.id);
+    const getEvidence = async () => {
+      const current = await query.get(opts.id);
+      const evidence = snapshot(current, opts.host, opts.id);
+      const observedTime = Date.parse(parsedAlert.timestamp_utc);
+      if (observedTime < Number(current.start_time_ms) || observedTime > Number(current.end_time_ms))
+        throw new Error("The recorded alert is outside the matching incident window.");
+      return evidence;
+    };
     const initial = JSON.stringify(sanitize(await getEvidence(), secret));
     const ok = await compare({alert, model, secret, fetcher: fetch, report, getEvidence: async () => {
       const snap = sanitize(await getEvidence(), secret);

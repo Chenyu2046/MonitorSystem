@@ -6,6 +6,16 @@ out="$RUNNER_TEMP/kernscope-thesis"
 pub="$RUNNER_TEMP/kernscope-thesis-publish"
 work="$RUNNER_TEMP/kernscope-scratch"
 mkdir -p "$out" "$pub" "$work"
+ai_stage="${KERNSCOPE_HOSTED_AI_STAGE:-0}"
+if [[ "$ai_stage" = 1 ]]; then
+  # Stage one live local CPU incident for a later, separately authorized step.
+  # No API key or model access belongs in this process.
+  test -z "${DEEPSEEK_API_KEY:-}"
+  mkdir -m 0700 "$RUNNER_TEMP/kernscope-ai-stage"
+  scenarios=(cpu)
+else
+  scenarios=(normal cpu memory disk network)
+fi
 compose=(docker compose -p kernscope-thesis-ci -f docker-compose.benchmark.yml -f "$RUNNER_TEMP/kernscope-thesis-db.yml")
 cat > "$RUNNER_TEMP/kernscope-thesis-db.yml" <<'YAML'
 services:
@@ -103,7 +113,7 @@ create_network() {
 declare -A roots=([cpu]=CPU_SATURATION [memory]=MEMORY_PRESSURE [disk]=DISK_IO_SATURATION [network]=NETWORK_STACK_PRESSURE)
 declare -A trigger=([cpu]=cpu_percent [memory]=mem_used_percent [disk]=disk_util_percent [network]=net_tx_kib_s)
 printf 'trial\tworkload_exit\treport_exit\n' > "$out/status.tsv"
-for case in normal cpu memory disk network; do
+for case in "${scenarios[@]}"; do
   trial="fault-$case"
   options=() bounds=(--baseline 50 --fault 30 --recovery 55)
   case "$case" in
@@ -150,6 +160,16 @@ PY
     fi
   fi
   stop_worker
+  if [[ "$ai_stage" = 1 ]]; then
+    test "$w" = 0 && test "$r" = 0 || exit 3
+    # Only one prepared candidate directory, same VM and still-running Manager.
+    touch "$RUNNER_TEMP/kernscope-ai-stage/ready"
+    for ((wait_i=0; wait_i<320; wait_i++)); do
+      if [[ -f "$RUNNER_TEMP/kernscope-ai-stage/done" ]]; then exit 0; fi
+      sleep 1
+    done
+    exit 4
+  fi
   stop_manager
   if [[ "$case" = network ]]; then sudo -n ip netns del kscope-peer || true; sudo -n ip link del ks-lab-host 2>/dev/null || true; fi
   printf '%s\t%s\t%s\n' "$trial" "$w" "$r" | tee -a "$out/status.tsv"

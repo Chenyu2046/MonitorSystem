@@ -23,6 +23,7 @@ test("CLI defaults to deny billing and transmission and only accepts loopback Ma
 test("baseline accepts only real matching alarm-shaped data, rejects unmatched or untriggered samples", () => {
   assert.equal(alert.host, "lab-worker");
   assert.equal(Object.hasOwn(alert,"incident_id"), false);
+  assert.equal(Object.hasOwn(alert,"timestamp_utc"), false);
   assert.throws(() => validateAlert({...alertRecord, observed: 77}, "bench-private", "42"), /did not trigger/);
   assert.throws(() => validateAlert({...alertRecord, evidence: []}, "bench-private", "42"), /Invalid alert/);
   assert.throws(() => validateAlert(alertRecord, "different-host", "42"), /Invalid alert/);
@@ -35,7 +36,7 @@ test("tool requires matching closed incident and numeric kernel probe evidence; 
       target:"10.0.0.1", value: 123, timestamp_ms:"20", detail:key, unit: "events"}]};
   const data = snapshot(incident, "bench-private", "42");
   assert.deepEqual(data.evidence, [{id:"evidence-1",source:"DiagnosticSnapshot.scheduler",
-    type:"scheduler_switches",value:123,timestamp_ms:"20",unit:"events"}]);
+    type:"scheduler_switches",value:123,elapsed_from_incident_start_ms:10,unit:"events"}]);
   assert.throws(() => snapshot({...incident, active:true}, "bench-private", "42"), /close/);
   assert.throws(() => snapshot({...incident,evidence:[{...incident.evidence[0],
     type:"diagnostic_capability_degraded"}]}, "bench-private", "42"), /No timestamped/);
