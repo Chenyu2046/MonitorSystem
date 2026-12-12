@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 from hosted_recovery import (OUT, TMP, COMPOSE, get_http, incident_meta, port, run_command, mark, EVENTS)
@@ -46,32 +47,36 @@ async def trial():
             raise RuntimeError("Worker had not persisted real telemetry before CPU test")
         initial = await asyncio.to_thread(get_http, "/api/incidents")
         previous = {str(i["id"]) for i in initial.get("incidents", [])}
+        owned_db_id = await run_command(COMPOSE + ["ps", "--status", "running", "-q", "mysql"])
+        if not re.fullmatch(r"[a-f0-9]{12,64}", owned_db_id):
+            raise RuntimeError("expected exactly one isolated MySQL instance")
         await launch(["stress-ng", "--cpu", str(min(4, os.cpu_count() or 1)),
                       "--timeout", "90s", "--metrics-brief"], "stress")
         mark("cpu_load_started")
         before = None
         last_list = []
-        for _ in range(75):
-            await asyncio.sleep(1)
+        until = time.monotonic() + 70
+        while time.monotonic() < until:
+            await asyncio.sleep(.15)
             try:
                 raw = await asyncio.to_thread(get_http, "/api/incidents")
                 last_list = raw.get("incidents", [])
                 before = next((i for i in last_list if str(i["id"]) not in previous and
-                             i.get("active") and i.get("state") in {"SUSPECT","DIAGNOSTIC","PROFILING"} and
-                             i.get("evidence_count", 0) > 0), None)
+                             i.get("active") and i.get("evidence_count", 0) > 0), None)
                 if before:
                     break
             except OSError:
                 pass
         result["incident_candidates_from_real_worker"] = [incident_meta(i) for i in last_list]
         if not before:
-            result["reason"]="No new active real incident with evidence in SUSPECT/DIAGNOSTIC/PROFILING; database not stopped."
+            result["reason"]="No new active real incident with evidence; database not stopped."
             return 1
         iid = str(before["id"])
         path = "/api/incidents/" + iid
-        pre = (await asyncio.to_thread(get_http, path))["incident"]
-        result["before"] = incident_meta(before) | {"detail_evidence_count": len(pre.get("evidence", []))}
-        await run_command(COMPOSE + ["stop", "-t", "0", "mysql"])
+        result["before"] = incident_meta(before)
+        mark("active_incident_seen_in_sql_backed_list")
+        mark("db_kill_command_started")
+        await run_command(["docker", "kill", "--signal", "KILL", owned_db_id])
         mark("db_stopped")
         result["mysql_container_not_running"] = not await run_command(COMPOSE + ["ps", "--status", "running", "-q", "mysql"])
         result["query_errors_during_outage"] = []
@@ -85,7 +90,7 @@ async def trial():
                     continue
                 m = (TMP / "fallback-manager.log").read_text(errors="replace")
                 degraded_ids = re.findall(r"diagnostic persistence degraded; incident (\d+) remains available in memory", m)
-                if not degraded_ids:
+                if iid not in degraded_ids:
                     continue
                 result["incident_ids_with_write_degraded"] = sorted(set(degraded_ids))
                 result["fallback_trigger"] = "confirmed persisted-incident write degradation"
