@@ -553,29 +553,26 @@ void QueryServiceImpl::SetIncident(const diagnostics::IncidentRecord& incident,
     start_time = range.start_time;
     end_time = range.end_time;
   }
-  int page = request->pagination().page();
-  int page_size = request->pagination().page_size();
-  if (page < 1) page = 1;
-  if (page_size < 1) page_size = 100;
-  const bool persisted =
-      query_manager_ && query_manager_->IsInitialized() &&
-      !host_manager_->IsDiagnosticPersistenceDegraded();
-  int total_count = 0;
-  auto incidents =
-      persisted ? query_manager_->QueryIncidents(
-                      request->server_name(), TimeRange{start_time, end_time},
-                      request->root_cause(), request->severity(), page,
-                      page_size, &total_count)
-                : host_manager_->GetIncidents(
-                      request->server_name(), start_time, end_time,
-                      request->root_cause(), request->severity());
-  if (total_count == 0 && !persisted) {
-    total_count = static_cast<int>(incidents.size());
+  const int page = std::max(1, request->pagination().page());
+  const int requested_size = request->pagination().page_size();
+  const int page_size = requested_size < 1 ? 100 : std::min(requested_size, 1000);
+  auto stored = query_manager_ && !host_manager_->IsDiagnosticPersistenceDegraded()
+      ? query_manager_->QueryIncidents(
+            request->server_name(), TimeRange{start_time, end_time},
+            request->root_cause(), request->severity(), page, page_size)
+      : std::nullopt;
+  if (context) context->AddInitialMetadata("kernscope-incident-source", stored ? "mysql" : "memory");
+  auto incidents = stored ? std::move(stored->records) : host_manager_->GetIncidents(
+      request->server_name(), start_time, end_time, request->root_cause(), request->severity());
+  const int total_count = stored ? stored->total_count : static_cast<int>(incidents.size());
+  const auto offset = static_cast<std::uint64_t>(page - 1) * page_size;
+  const std::size_t begin = stored ? 0 : std::min<std::uint64_t>(offset, incidents.size());
+  const std::size_t end = std::min(incidents.size(), begin + static_cast<std::size_t>(page_size));
+  if (!stored) {
+    for (std::size_t index = begin; index < end; ++index) {
+      incidents[index].id = host_manager_->PublishIncidentId(incidents[index].id);
+    }
   }
-  const std::size_t begin =
-      persisted ? 0 : static_cast<std::size_t>(page - 1) * page_size;
-  const std::size_t end =
-      std::min(incidents.size(), begin + static_cast<std::size_t>(page_size));
   for (std::size_t index = begin; index < end; ++index) {
     SetIncident(incidents[index], response->add_incidents());
   }
@@ -594,11 +591,17 @@ void QueryServiceImpl::SetIncident(const diagnostics::IncidentRecord& incident,
     return grpc::Status(grpc::StatusCode::UNAVAILABLE,
                         "Host manager not initialized");
   }
-  const auto incident =
-      query_manager_ && query_manager_->IsInitialized() &&
-              !host_manager_->IsDiagnosticPersistenceDegraded()
-          ? query_manager_->QueryIncident(request->incident_id())
-          : host_manager_->GetIncident(request->incident_id());
+  const auto api_id = request->incident_id();
+  const auto sql_id = host_manager_->ResolveSqlIncidentId(api_id);
+  std::optional<IncidentDetail> stored;
+  if (query_manager_ && !host_manager_->IsDiagnosticPersistenceDegraded()) {
+    // An uncommitted memory-only alias cannot match an SQL row.
+    stored = sql_id ? query_manager_->QueryIncident(*sql_id)
+                    : std::optional<IncidentDetail>(IncidentDetail{});
+  }
+  if (context) context->AddInitialMetadata("kernscope-incident-source", stored ? "mysql" : "memory");
+  auto incident = stored ? std::move(stored->record)
+                         : host_manager_->GetIncidentForFallback(api_id);
   if (!incident) {
     return grpc::Status(grpc::StatusCode::NOT_FOUND, "Incident not found");
   }
@@ -615,12 +618,13 @@ void QueryServiceImpl::SetIncident(const diagnostics::IncidentRecord& incident,
     return grpc::Status(grpc::StatusCode::UNAVAILABLE,
                         "Host manager not initialized");
   }
-  const auto incidents =
-      query_manager_ && query_manager_->IsInitialized() &&
-              !host_manager_->IsDiagnosticPersistenceDegraded()
-          ? query_manager_->QueryActiveIncidents(request->server_name())
-          : host_manager_->GetActiveIncidents(request->server_name());
-  for (const auto& incident : incidents) {
+  auto stored = query_manager_ && !host_manager_->IsDiagnosticPersistenceDegraded()
+      ? query_manager_->QueryActiveIncidents(request->server_name())
+      : std::nullopt;
+  if (context) context->AddInitialMetadata("kernscope-incident-source", stored ? "mysql" : "memory");
+  auto incidents = stored ? std::move(*stored) : host_manager_->GetActiveIncidents(request->server_name());
+  for (auto& incident : incidents) {
+    if (!stored) incident.id = host_manager_->PublishIncidentId(incident.id);
     SetIncident(incident, response->add_incidents());
   }
   return grpc::Status::OK;
