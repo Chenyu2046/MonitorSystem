@@ -237,6 +237,29 @@ def real_worker(a):
     finally:
         stop(proc)
 
+def refinement(a):
+    path=a.out/"boundary-summary.json"
+    data={"description":"one-VM veth, default Manager queues; 200 synchronized clients, 9-second slots, two repetitions per interval",
+          "start_utc":utc(),"rates":[400,500,600,700,800],"rows":[]}
+    emit_json(path,data)
+    try:
+        order=[500,400,333,286,250]
+        for rep, intervals in enumerate((order,order[::-1]),1):
+            for interval in intervals:
+                try:
+                    row=one(a,f"boundary-veth-{interval}-{rep}","veth",200,9,interval,True)
+                except (RuntimeError, sp.SubprocessError, OSError) as e:
+                    data["aborted"]={"interval_ms":interval,"repeat":rep,"reason":str(e)}
+                    raise
+                data["rows"].append(row)
+                emit_json(path,data)
+                if not row["reconciled"]:
+                    data["aborted"]={"interval_ms":interval,"repeat":rep,"reason":"unreconciled or censored; do not extend load"}
+                    raise RuntimeError(data["aborted"]["reason"])
+    finally:
+        data["end_utc"]=utc()
+        emit_json(path,data)
+
 def main_runs(a):
     results={"topology":"one VM; client inside veth netns, Manager and MySQL on host", "start_utc":utc(),
              "methodology":"Bounded finite local test. C++ benchmark has one synchronous RPC per virtual worker and catches up outstanding slots; offered rate nominal, actual and censored separate. CPU%=one core. Default queue, warm reused DB, sequential fresh Manager. Veth not VPC/physical link.", "matched":[], "saturation":[]}
@@ -305,12 +328,15 @@ def main():
             p.add_argument("--container",required=True)
             p.add_argument("--db-pid",type=int,required=True)
             p.add_argument("--devices",choices=["ready","unavailable"],required=True)
+            p.add_argument("--refine", action="store_true")
     a=root.parse_args()
     if (a.ns,a.server,a.client)!=("ks-link-client","10.253.231.1","10.253.231.2"):
         root.error("only the dedicated namespace pair is allowed")
     a.out=a.out.resolve()
     if a.mode=="iperf":
         run_iperf(a)
+    elif a.refine:
+        refinement(a)
     else:
         main_runs(a)
 
