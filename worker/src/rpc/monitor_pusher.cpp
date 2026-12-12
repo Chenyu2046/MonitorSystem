@@ -89,6 +89,13 @@ monitor::diagnostics::ObservabilityConfig MakeObservabilityConfig(
   } else {
     config.normal_interval_ms = -1;
   }
+  if (std::getenv("KERNSCOPE_BENCH_SENDER_MAX_QUEUE_ITEMS")) {
+    int max_queue_items = 0;
+    config.sender_max_queue_items =
+        ApplyPositiveEnv("KERNSCOPE_BENCH_SENDER_MAX_QUEUE_ITEMS", &max_queue_items)
+            ? static_cast<std::size_t>(max_queue_items)
+            : 0;
+  }
   ApplyPositiveEnv("KERNSCOPE_NORMAL_INTERVAL_MS", &config.normal_interval_ms);
   ApplyPositiveEnv("KERNSCOPE_SUSPECT_INTERVAL_MS", &config.suspect_interval_ms);
   ApplyPositiveEnv("KERNSCOPE_DIAGNOSTIC_INTERVAL_MS",
@@ -691,6 +698,7 @@ bool MonitorPusher::PushOnce() {
   const auto session_id = need_perf_identity ? info.sample_session_id()
                                              : std::string{};
   const auto sequence = info.sample_sequence();
+  const bool queue_priority = need_perf_identity && MonitorSendQueue::IsPriority(info);
   const bool queued = send_queue_.Push(std::move(info), enqueue_start);
   const auto enqueue_us = perf::ElapsedUs(enqueue_start);
   const auto total_us = perf::ElapsedUs(prepare_start);
@@ -715,6 +723,8 @@ bool MonitorPusher::PushOnce() {
              << " probe_apply_us=" << probe_apply_us
              << " probe_snapshot_us=" << probe_snapshot_us
              << " proto_build_us=" << proto_build_us
+             << " queue_priority=" << (queue_priority ? 1 : 0)
+             << " queue_dropped_total=" << send_queue_.dropped_count()
              << " enqueue_us=" << enqueue_us
              << " total_us=" << total_us
              << " worker_prepare_total_us=" << total_us
