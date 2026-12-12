@@ -168,15 +168,18 @@ bool QueryManager::Init(const std::string& host, const std::string& user,
 bool QueryManager::ConnectLocked(bool validate_schema) {
   conn_ = mysql_init(nullptr);
   if (!conn_) return false;
-  if (!ApplyMysqlTimeouts(conn_, GetMysqlTimeoutConfig(), "QueryManager") ||
-      !mysql_real_connect(conn_, host_.c_str(), user_.c_str(), password_.c_str(),
-                          database_.c_str(), 0, nullptr, 0) ||
-      mysql_set_character_set(conn_, "utf8mb4") != 0 ||
-      (validate_schema && !EnsureOrdinarySchemaReady(conn_))) {
+  const auto fail = [this](const char* stage) {
+    std::cerr << "QueryManager: connection failed at " << stage
+              << "; mysql_errno=" << mysql_errno(conn_) << std::endl;
     mysql_close(conn_);
     conn_ = nullptr;
     return false;
-  }
+  };
+  if (!ApplyMysqlTimeouts(conn_, GetMysqlTimeoutConfig(), "QueryManager")) return fail("timeouts");
+  if (!mysql_real_connect(conn_, host_.c_str(), user_.c_str(), password_.c_str(),
+                          database_.c_str(), 0, nullptr, 0)) return fail("connect");
+  if (mysql_set_character_set(conn_, "utf8mb4") != 0) return fail("charset");
+  if (validate_schema && !EnsureOrdinarySchemaReady(conn_)) return fail("schema");
   return true;
 }
 
