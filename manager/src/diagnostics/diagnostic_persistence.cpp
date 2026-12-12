@@ -36,6 +36,22 @@ bool DiagnosticPersistence::Init(const std::string& host,
     return true;
   }
 
+  host_ = host;
+  user_ = user;
+  password_ = password;
+  initialized_ = ConnectLocked(true);
+  return initialized_;
+#else
+  (void)host;
+  (void)user;
+  (void)password;
+  (void)database;
+  return false;
+#endif
+}
+
+#ifdef ENABLE_MYSQL
+bool DiagnosticPersistence::ConnectLocked(bool initialize_schema) {
   connection_ = mysql_init(nullptr);
   if (!connection_) {
     std::cerr << "DiagnosticPersistence: mysql_init failed" << std::endl;
@@ -47,30 +63,23 @@ bool DiagnosticPersistence::Init(const std::string& host,
     connection_ = nullptr;
     return false;
   }
-  if (!mysql_real_connect(connection_, host.c_str(), user.c_str(),
-                          password.c_str(), database.c_str(), 0, nullptr, 0)) {
+  if (!mysql_real_connect(connection_, host_.c_str(), user_.c_str(),
+                          password_.c_str(), database_.c_str(), 0, nullptr, 0)) {
     std::cerr << "DiagnosticPersistence: mysql_real_connect failed: "
               << mysql_error(connection_) << std::endl;
     mysql_close(connection_);
     connection_ = nullptr;
     return false;
   }
-  mysql_set_character_set(connection_, "utf8mb4");
-  if (!EnsureSchema()) {
+  if (mysql_set_character_set(connection_, "utf8mb4") != 0 ||
+      (initialize_schema && !EnsureSchema())) {
     mysql_close(connection_);
     connection_ = nullptr;
     return false;
   }
-  initialized_ = true;
   return true;
-#else
-  (void)host;
-  (void)user;
-  (void)password;
-  (void)database;
-  return false;
-#endif
 }
+#endif
 
 void DiagnosticPersistence::Close() {
   // Close 与 Save 共用 mutex_，保证 mysql_close 不会和正在执行的 query
@@ -90,20 +99,35 @@ bool DiagnosticPersistence::IsInitialized() const {
   return initialized_;
 }
 
-bool DiagnosticPersistence::Save(const IncidentRecord& incident) {
+bool DiagnosticPersistence::Save(const IncidentRecord& incident,
+                                 std::uint64_t* committed_id) {
+  if (committed_id) *committed_id = 0;
   // 一个 incident snapshot 的主表、根因和 evidence 必须原子提交；只有
   // root_causes 非空的记录才进入持久化路径。
 #ifdef ENABLE_MYSQL
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!initialized_ || !connection_ || incident.root_causes.empty()) {
-    return false;
+  if (!initialized_ || incident.root_causes.empty()) return false;
+  const auto now = std::chrono::steady_clock::now();
+  if (!connection_) {
+    if (now < reconnect_at_) return false;
+    reconnect_at_ = now + std::chrono::seconds(1);
+    if (!ConnectLocked(false)) return false;
   }
 
   // 事务开始后任何 Execute/查询失败都走 rollback，避免留下半条诊断链。
+  const auto invalidate = [this] {
+    mysql_close(connection_);
+    connection_ = nullptr;
+    reconnect_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  };
   if (!Execute("START TRANSACTION")) {
+    invalidate();
     return false;
   }
-  const auto rollback = [this] { Execute("ROLLBACK"); };
+  const auto rollback = [this, &invalidate] {
+    Execute("ROLLBACK");
+    invalidate();
+  };
 
   const auto& cause = *std::max_element(
       incident.root_causes.begin(), incident.root_causes.end(),
@@ -162,6 +186,7 @@ bool DiagnosticPersistence::Save(const IncidentRecord& incident) {
     rollback();
     return false;
   }
+  if (committed_id) *committed_id = incident_id;
   return true;
 #else
   (void)incident;
