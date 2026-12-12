@@ -22,6 +22,7 @@
 #include <iostream>
 #include <random>
 #include <sstream>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -101,6 +102,25 @@ monitor::diagnostics::ObservabilityConfig MakeObservabilityConfig(
       config.ebpf_object_dir = object_dir;
     } else {
       config.ebpf_object_dir.clear();
+    }
+  }
+  if (const char* mode = std::getenv("KERNSCOPE_PROBE_MODE")) {
+    if (std::string_view(mode) == "always-on") {
+      config.probe_mode = monitor::diagnostics::DiagnosticProbeMode::kAlwaysOn;
+    } else if (std::string_view(mode) != "adaptive") {
+      std::cerr << "KERNSCOPE_PROBE_MODE must be adaptive or always-on"
+                << std::endl;
+      config.probe_mode = monitor::diagnostics::DiagnosticProbeMode::kInvalid;
+    }
+  }
+  if (const char* disable_profile =
+          std::getenv("KERNSCOPE_BENCH_DISABLE_STACK_PROFILING")) {
+    if (std::string_view(disable_profile) == "1") {
+      config.stack_profiling_enabled = false;
+    } else if (std::string_view(disable_profile) != "0") {
+      std::cerr << "KERNSCOPE_BENCH_DISABLE_STACK_PROFILING must be 0 or 1"
+                << std::endl;
+      config.probe_mode = monitor::diagnostics::DiagnosticProbeMode::kInvalid;
     }
   }
   return config;
@@ -346,7 +366,10 @@ MonitorPusher::MonitorPusher(const std::string& manager_address,
       state_machine_(observability_config_),
       probe_controller_(observability_config_.ebpf_object_dir,
                         observability_config_.profiling_sample_hz,
-                        observability_config_.profiling_max_duration_sec),
+                        observability_config_.profiling_max_duration_sec,
+                        observability_config_.probe_mode,
+                        observability_config_.stack_profiling_enabled,
+                        IsDiagnosticLogEnabled()),
       send_queue_(observability_config_.sender_max_queue_items,
                   observability_config_.sender_max_queue_bytes) {
   sample_session_id_ = GenerateSampleSessionId();
@@ -371,10 +394,33 @@ bool MonitorPusher::Start() {
   if (!running_.compare_exchange_strong(expected, true)) {
     return false;
   }
+#ifndef ENABLE_EBPF
+  if (observability_config_.probe_mode ==
+      diagnostics::DiagnosticProbeMode::kAlwaysOn) {
+    running_.store(false);
+    std::cerr << "Always-on probe baseline requires ENABLE_EBPF=ON"
+              << std::endl;
+    return false;
+  }
+#endif
   if (!observability_config_.IsValid() || !collector_->Init()) {
     running_.store(false);
     std::cerr << "MonitorPusher startup validation failed" << std::endl;
     return false;
+  }
+  if (IsDiagnosticLogEnabled()) {
+    std::cout
+        << "[KernScopeExperiment] probe_mode="
+        << (observability_config_.probe_mode ==
+                    diagnostics::DiagnosticProbeMode::kAlwaysOn
+                ? "always-on"
+                : "adaptive")
+        << " stack_profiling_enabled="
+        << observability_config_.stack_profiling_enabled
+        << " normal_interval_ms=" << observability_config_.normal_interval_ms
+        << " suspect_interval_ms=" << observability_config_.suspect_interval_ms
+        << " diagnostic_interval_ms=" << observability_config_.diagnostic_interval_ms
+        << std::endl;
   }
   // 先打开队列，再启动消费者，保证采集线程创建后可以立即入队。
   send_queue_.Open();
@@ -472,7 +518,8 @@ bool MonitorPusher::PushOnce() {
     const auto timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                   std::chrono::system_clock::now().time_since_epoch())
                                   .count();
-    std::cout << "[KernScope] timestamp_ms=" << timestamp_ms
+    std::ostringstream line;
+    line << "[KernScope] timestamp_ms=" << timestamp_ms
               << " state=" << StateName(state) << " active_probes=";
     bool first = true;
     for (const auto kind : {diagnostics::ProbeKind::kTcp,
@@ -482,11 +529,20 @@ bool MonitorPusher::PushOnce() {
                             diagnostics::ProbeKind::kOffCpuProfile}) {
       const auto& status = probe_controller_.Status(kind);
       if (!status.requested) continue;
-      if (!first) std::cout << ",";
-      std::cout << ProbeName(kind) << (status.attached ? ":attached" : ":failed");
+      if (!first) line << ",";
+      line << ProbeName(kind) << (status.attached ? ":attached" : ":failed");
       first = false;
     }
-    std::cout << " probes_ready=" << probes_ready << std::endl;
+    line << " probes_ready=" << probes_ready
+         << " sample_timestamp_ms=" << sample_timestamp_ms
+         << " state_before=" << StateName(state_before)
+         << " sample_sequence=" << info.sample_sequence()
+         << " anomaly_score=" << anomaly.overall_score;
+    for (const auto& signal : local_anomaly.signals) {
+      line << " metric_" << signal.metric << "=" << signal.value;
+    }
+    line << '\n';
+    std::cout << line.str() << std::flush;
   }
   // ---------- 5. 读取本轮 eBPF/profiling 诊断快照 ----------
   diagnostics::DiagnosticSnapshot diagnostic_snapshot;

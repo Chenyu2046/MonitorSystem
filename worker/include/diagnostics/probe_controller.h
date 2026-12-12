@@ -16,8 +16,10 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 
 #include "diagnostics/diagnostic_snapshot.h"
+#include "diagnostics/observability_config.h"
 #include "diagnostics/observability_state.h"
 #include "diagnostics/profile_session.h"
 
@@ -43,7 +45,11 @@ class ProbeController {
  public:
   explicit ProbeController(std::string object_dir = {},
                            int profile_sample_hz = 49,
-                           int profile_max_duration_sec = 30);
+                           int profile_max_duration_sec = 30,
+                           DiagnosticProbeMode mode =
+                               DiagnosticProbeMode::kAdaptive,
+                           bool stack_profiling_enabled = true,
+                           bool lifecycle_log = false);
   ~ProbeController();
 
   /**
@@ -91,12 +97,17 @@ class ProbeController {
   static std::size_t Index(ProbeKind kind);
   static std::set<ProbeKind> DesiredFor(ObservabilityState state,
                                         ProfileType profile_type,
-                                        bool profile_active);
+                                        bool profile_active,
+                                        DiagnosticProbeMode mode);
   void DetachProfile();
+  void LogLifecycle(ProbeKind kind, std::string_view event, int error = 0) const;
 
   std::string object_dir_;
   int profile_sample_hz_;
   std::chrono::seconds profile_max_duration_;
+  DiagnosticProbeMode mode_;
+  bool stack_profiling_enabled_;
+  bool lifecycle_log_;
   std::set<ProbeKind> desired_probes_;
   std::array<ProbeStatus, 5> statuses_{};
   std::size_t apply_count_ = 0;

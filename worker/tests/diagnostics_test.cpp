@@ -10,6 +10,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -218,6 +219,42 @@ void TestProbeController() {
   assert(controller.DesiredProbes().count(ProbeKind::kOnCpuProfile) == 0);
 }
 
+/** Always-on compares the same three probes as adaptive DIAGNOSTIC. */
+void TestAlwaysOnProbeBaseline() {
+  using monitor::diagnostics::DiagnosticProbeMode;
+  const std::set<ProbeKind> diagnostic_probes{
+      ProbeKind::kTcp, ProbeKind::kBlockIo, ProbeKind::kScheduler};
+
+  ProbeController adaptive;
+  adaptive.Apply(ObservabilityState::kDiagnostic);
+  assert(adaptive.DesiredProbes() == diagnostic_probes);
+
+  ProbeController always_on({}, 49, 30, DiagnosticProbeMode::kAlwaysOn);
+  always_on.Apply(ObservabilityState::kNormal);
+  assert(always_on.DesiredProbes() == diagnostic_probes);
+  // The fake/unprivileged test build requests probes but cannot claim attach.
+  assert(always_on.Status(ProbeKind::kTcp).requested);
+  assert(!always_on.Status(ProbeKind::kTcp).attached);
+  always_on.Apply(ObservabilityState::kSuspect);
+  always_on.Apply(ObservabilityState::kDiagnostic);
+  always_on.Apply(ObservabilityState::kCooldown);
+  assert(always_on.ApplyCount() == 1);
+  assert(always_on.DesiredProbes() == diagnostic_probes);
+
+  const auto start = ProfileSession::Clock::now();
+  always_on.Apply(ObservabilityState::kProfiling, ProfileType::kOffCpu, start);
+  assert(always_on.DesiredProbes().count(ProbeKind::kOffCpuProfile) == 1);
+  always_on.Apply(ObservabilityState::kProfiling, ProfileType::kOffCpu,
+                  start + std::chrono::seconds(31));
+  assert(always_on.DesiredProbes() == diagnostic_probes);
+  always_on.Apply(ObservabilityState::kNormal);
+  assert(always_on.DesiredProbes() == diagnostic_probes);
+
+  ProbeController isolated({}, 49, 30, DiagnosticProbeMode::kAlwaysOn, false);
+  isolated.Apply(ObservabilityState::kProfiling, ProfileType::kOnCpu);
+  assert(isolated.DesiredProbes() == diagnostic_probes);
+}
+
 /** @brief 验证 profiling session start/expire/close 幂等行为。 */
 void TestProfileSession() {
   bool detached = false;
@@ -413,6 +450,7 @@ int main() {
   TestStateMachineTransitions();
   TestRecoveryHysteresis();
   TestProbeController();
+  TestAlwaysOnProbeBaseline();
   TestProfileSession();
   TestSymbolizerFallback();
   TestProfileStackFrames();

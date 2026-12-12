@@ -13,7 +13,9 @@ namespace monitor::diagnostics {
 bool ObservabilityConfig::IsValid() const {
   // 所有比较集中在这里，确保状态机、ProbeController 和发送队列看到的
   // 参数处于同一组基本不变量内；具体业务阈值仍由调用方解释。
-  return normal_interval_ms >= 1000 && suspect_interval_ms >= 1000 &&
+  return (probe_mode == DiagnosticProbeMode::kAdaptive ||
+          probe_mode == DiagnosticProbeMode::kAlwaysOn) &&
+         normal_interval_ms >= 1000 && suspect_interval_ms >= 1000 &&
          diagnostic_interval_ms >= 1000 && anomaly_enter_count > 0 &&
          diagnostic_enter_count > 0 && anomaly_exit_count > 0 &&
          profiling_duration_sec > 0 && profiling_max_duration_sec > 0 &&

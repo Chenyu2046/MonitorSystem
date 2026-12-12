@@ -1,0 +1,6 @@
+# Apply after docker-compose.benchmark.yml. Only use a dedicated test machine.
+services:
+  manager:
+    ports:
+      - "127.0.0.1:50051:50051"
+      - "${KERNSCOPE_LAB_PRIVATE_BIND:?Set KERNSCOPE_LAB_PRIVATE_BIND to the isolated lab IPv4}:50051:50051"

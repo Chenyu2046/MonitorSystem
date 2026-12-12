@@ -14,6 +14,9 @@
 
 namespace monitor::diagnostics {
 
+// Always-on is a lab baseline for the three non-stack diagnostic probes.
+enum class DiagnosticProbeMode { kAdaptive, kAlwaysOn, kInvalid };
+
 /**
  * @brief 诊断控制平面的不可变参数快照。
  *
@@ -39,6 +42,8 @@ struct ObservabilityConfig {
   int profiling_max_duration_sec = 30;
   int profiling_sample_hz = 49;
   int cooldown_sec = 30;
+  DiagnosticProbeMode probe_mode = DiagnosticProbeMode::kAdaptive;
+  bool stack_profiling_enabled = true;
   std::string ebpf_object_dir = "worker/src/ebpf/.output";
 
   std::size_t sender_max_queue_items = 32;

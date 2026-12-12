@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <iostream>
+#include <sstream>
 #include <utility>
 #include <vector>
 
@@ -468,12 +470,18 @@ struct ProbeController::Runtime {
 };
 
 ProbeController::ProbeController(std::string object_dir, int profile_sample_hz,
-                                 int profile_max_duration_sec)
+                                 int profile_max_duration_sec,
+                                 DiagnosticProbeMode mode,
+                                 bool stack_profiling_enabled,
+                                 bool lifecycle_log)
     : object_dir_(object_dir.empty() ? "worker/src/ebpf/.output"
                                      : std::move(object_dir)),
       profile_sample_hz_(std::max(1, profile_sample_hz)),
       profile_max_duration_(
           std::chrono::seconds(std::max(1, profile_max_duration_sec))),
+      mode_(mode),
+      stack_profiling_enabled_(stack_profiling_enabled),
+      lifecycle_log_(lifecycle_log),
       runtime_(std::make_unique<Runtime>()) {}
 
 ProbeController::~ProbeController() {
@@ -482,8 +490,11 @@ ProbeController::~ProbeController() {
     profile_session_.reset();
   }
 #ifdef ENABLE_EBPF
-  for (auto& probe : runtime_->probes) {
-    DestroyLoadedProbe(&probe);
+  for (const auto kind : {ProbeKind::kTcp, ProbeKind::kBlockIo,
+                          ProbeKind::kScheduler, ProbeKind::kOnCpuProfile,
+                          ProbeKind::kOffCpuProfile}) {
+    DestroyLoadedProbe(&runtime_->probes[Index(kind)]);
+    if (Status(kind).attached) LogLifecycle(kind, "detached");
   }
 #endif
 }
@@ -493,7 +504,8 @@ bool ProbeController::Apply(ObservabilityState state, ProfileType profile_type,
   // Apply 是状态机与内核 Probe 之间的唯一编排点：先处理 profiling
   // session 生命周期，再根据目标集合增量 attach/detach，最后更新重试
   // 状态。调用发生在 MonitorPusher 的控制循环中。
-  const bool profiling_requested = state == ObservabilityState::kProfiling;
+  const bool profiling_requested =
+      stack_profiling_enabled_ && state == ObservabilityState::kProfiling;
   if (!profiling_requested) {
     profile_expired_ = false;
   }
@@ -520,7 +532,7 @@ bool ProbeController::Apply(ObservabilityState state, ProfileType profile_type,
       profile_session_ && profile_session_->active() && profiling_requested;
   // desired 只描述当前状态所需的 Probe；例如 SUSPECT 只需要 TCP/Block
   // I/O，DIAGNOSTIC 再增加 Scheduler，profiling 才增加一种 stack Probe。
-  const auto desired = DesiredFor(state, profile_type, profile_active);
+  const auto desired = DesiredFor(state, profile_type, profile_active, mode_);
   const bool changed = !initialized_ || desired != desired_probes_;
 
   const auto all_available_now = [this] {
@@ -557,11 +569,13 @@ bool ProbeController::Apply(ObservabilityState state, ProfileType profile_type,
         ProbeKind::kOnCpuProfile, ProbeKind::kOffCpuProfile}) {
     ProbeStatus& status = statuses_[Index(kind)];
     const bool requested = desired.find(kind) != desired.end();
+    const bool was_requested = status.requested;
     status.requested = requested;
 
     if (!requested) {
 #ifdef ENABLE_EBPF
       DestroyLoadedProbe(&runtime_->probes[Index(kind)]);
+      if (status.attached) LogLifecycle(kind, "detached");
 #endif
       status.available = false;
       status.attached = false;
@@ -571,15 +585,20 @@ bool ProbeController::Apply(ObservabilityState state, ProfileType profile_type,
     }
 
 #ifdef ENABLE_EBPF
-    if (!changed && status.attached) {
+    // Adding/removing a bounded stack profile must not churn already
+    // requested probes in the always-on baseline.
+    const bool keep_existing =
+        !changed || (mode_ == DiagnosticProbeMode::kAlwaysOn && was_requested);
+    if (keep_existing && status.attached) {
       all_available = all_available && status.available;
       continue;
     }
-    if (!changed && !AttachRetryDue(status, now)) {
+    if (keep_existing && !AttachRetryDue(status, now)) {
       all_available = false;
       continue;
     }
     DestroyLoadedProbe(&runtime_->probes[Index(kind)]);
+    if (status.attached) LogLifecycle(kind, "detached");
     status.last_error = 0;
     // LoadProbe 内部完成 BPF object load、hook/perf attach 和 map 准备；
     // 失败只记录状态并安排有限重试，不阻塞基础 MonitorInfo 上报。
@@ -587,6 +606,8 @@ bool ProbeController::Apply(ObservabilityState state, ProfileType profile_type,
         LoadProbe(object_dir_, kind, profile_sample_hz_,
                   &runtime_->probes[Index(kind)], &status.last_error);
     status.available = status.attached;
+    LogLifecycle(kind, status.attached ? "attached" : "attach_failed",
+                 status.last_error);
     if (status.attached) {
       ClearAttachRetry(&status);
     } else {
@@ -596,6 +617,9 @@ bool ProbeController::Apply(ObservabilityState state, ProfileType profile_type,
     status.available = false;
     status.attached = false;
     status.last_error = -ENOTSUP;
+    if (!was_requested) {
+      LogLifecycle(kind, "attach_unavailable", status.last_error);
+    }
 #endif
     all_available = all_available && status.available;
   }
@@ -705,28 +729,36 @@ std::size_t ProbeController::Index(ProbeKind kind) {
 
 std::set<ProbeKind> ProbeController::DesiredFor(ObservabilityState state,
                                                 ProfileType profile_type,
-                                                bool profile_active) {
+                                                bool profile_active,
+                                                DiagnosticProbeMode mode) {
   // 状态到 Probe 的映射体现诊断成本分层：普通/怀疑/诊断逐级增加资源，
   // profiling 只在 ProfileSession 已 active 时 attach OnCPU 或 OffCPU。
-  std::set<ProbeKind> desired;
+  const auto diagnostics = [] {
+    return std::set<ProbeKind>{ProbeKind::kTcp, ProbeKind::kBlockIo,
+                              ProbeKind::kScheduler};
+  };
+  const bool always_on = mode == DiagnosticProbeMode::kAlwaysOn;
   switch (state) {
     case ObservabilityState::kNormal:
-      return desired;
+      return always_on ? diagnostics() : std::set<ProbeKind>{};
     case ObservabilityState::kSuspect:
-      return {ProbeKind::kTcp, ProbeKind::kBlockIo};
+      return always_on
+                 ? diagnostics()
+                 : std::set<ProbeKind>{ProbeKind::kTcp, ProbeKind::kBlockIo};
     case ObservabilityState::kDiagnostic:
     case ObservabilityState::kCooldown:
-      return {ProbeKind::kTcp, ProbeKind::kBlockIo, ProbeKind::kScheduler};
-    case ObservabilityState::kProfiling:
-      desired = {ProbeKind::kTcp, ProbeKind::kBlockIo, ProbeKind::kScheduler};
+      return diagnostics();
+    case ObservabilityState::kProfiling: {
+      auto desired = diagnostics();
       if (profile_active) {
         desired.insert(profile_type == ProfileType::kOnCpu
                            ? ProbeKind::kOnCpuProfile
                            : ProbeKind::kOffCpuProfile);
       }
       return desired;
+    }
   }
-  return desired;
+  return {};
 }
 
 void ProbeController::DetachProfile() {
@@ -736,12 +768,29 @@ void ProbeController::DetachProfile() {
 #endif
   for (ProbeKind kind : {ProbeKind::kOnCpuProfile, ProbeKind::kOffCpuProfile}) {
     ProbeStatus& status = statuses_[Index(kind)];
+    if (status.attached) LogLifecycle(kind, "detached");
     status.requested = false;
     status.available = false;
     status.attached = false;
     status.last_error = 0;
     ClearAttachRetry(&status);
   }
+}
+
+void ProbeController::LogLifecycle(ProbeKind kind, std::string_view event,
+                                   int error) const {
+  if (!lifecycle_log_) return;
+  static constexpr const char* kProbeNames[] = {
+      "TCP", "BLOCK_IO", "SCHEDULER", "ONCPU", "OFFCPU"};
+  const auto timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  std::ostringstream out;
+  out << "[KernScopeProbe] timestamp_ms=" << timestamp_ms
+      << " mode="
+      << (mode_ == DiagnosticProbeMode::kAlwaysOn ? "always-on" : "adaptive")
+      << " probe=" << kProbeNames[Index(kind)] << " event=" << event
+      << " error=" << error << '\n';
+  std::cout << out.str() << std::flush;
 }
 
 }  // namespace monitor::diagnostics
