@@ -121,13 +121,24 @@ def flow(run, name, streams, seconds):
                       "-P", str(streams), "-t", str(seconds), "-J"]
             dump(run / (name + "-command.json"), ["ip", "netns", "exec", LEFT, *client])
             result = ns(LEFT, *client, timeout=20)
-            (run / (name + "-client.json")).write_text(result.stdout)
+            client_data = json.loads(result.stdout)
+            client_data.pop("system_info", None)  # iperf's uname includes the ephemeral runner hostname.
+            dump(run / (name + "-client.json"), client_data)
             if server.wait(timeout=10) != 0:
                 raise RuntimeError("iperf3 server failed")
-            if "error" in json.loads(result.stdout) or "error" in json.loads(target.read_text()):
+            if "error" in client_data:
                 raise RuntimeError("iperf3 reported an error")
         finally:
             stop(server)
+    try:
+        server_data = json.loads(target.read_text())
+    except (OSError, json.JSONDecodeError):
+        target.unlink(missing_ok=True)
+        raise RuntimeError("iperf3 server did not produce complete JSON") from None
+    server_data.pop("system_info", None)
+    dump(target, server_data)
+    if "error" in server_data:
+        raise RuntimeError("iperf3 reported an error")
 
 
 def single(out, bins, reader, idx, streams, trial, variant):
@@ -203,7 +214,6 @@ def main():
             ns(name, "ip", "addr", "add", address, "dev", device)
             ns(name, "ip", "link", "set", "dev", device, "up")
             ns(name, "ip", "link", "set", "dev", "lo", "up")
-            ns(name, "ip", "route", "show", "default")
             if ns(name, "ip", "route", "show", "default").stdout.strip():
                 raise RuntimeError("lab namespace unexpectedly has a default route")
             for feature in ("tso", "gso", "gro"):
