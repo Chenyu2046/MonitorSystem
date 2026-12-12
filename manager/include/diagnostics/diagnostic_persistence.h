@@ -39,10 +39,11 @@ class DiagnosticPersistence {
   /** @brief 返回当前持久化能力是否已初始化。 */
   bool IsInitialized() const;
   /** @brief 事务写入 incident 及其 evidence/root causes。 */
-  bool Save(const IncidentRecord& incident);
+  bool Save(const IncidentRecord& incident, std::uint64_t* committed_id = nullptr);
 
  private:
 #ifdef ENABLE_MYSQL
+  bool ConnectLocked(bool initialize_schema);
   bool EnsureSchema();
   bool Execute(const std::string& sql);
   std::string Escape(const std::string& value) const;
@@ -54,6 +55,8 @@ class DiagnosticPersistence {
                       const std::vector<RootCause>& root_causes);
 
   MYSQL* connection_ = nullptr;
+  std::string host_, user_, password_, database_;
+  std::chrono::steady_clock::time_point reconnect_at_{};
 #endif
   mutable std::mutex mutex_;
   bool initialized_ = false;
