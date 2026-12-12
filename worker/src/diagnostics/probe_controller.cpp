@@ -585,15 +585,16 @@ bool ProbeController::Apply(ObservabilityState state, ProfileType profile_type,
     }
 
 #ifdef ENABLE_EBPF
-    // Adding/removing a bounded stack profile must not churn already
-    // requested probes in the always-on baseline.
-    const bool keep_existing =
-        !changed || (mode_ == DiagnosticProbeMode::kAlwaysOn && was_requested);
-    if (keep_existing && status.attached) {
+    // Reconcile per probe, not per desired-set revision. Keeping a live link
+    // also preserves its accumulated map. If this probe is still desired
+    // but failed to attach, retain its own retry budget and deadline.
+    // ProfileSession::Close explicitly resets stack probes when their session
+    // expires or changes type; sampling frequency is immutable per controller.
+    if (was_requested && status.attached) {
       all_available = all_available && status.available;
       continue;
     }
-    if (keep_existing && !AttachRetryDue(status, now)) {
+    if (was_requested && !AttachRetryDue(status, now)) {
       all_available = false;
       continue;
     }
