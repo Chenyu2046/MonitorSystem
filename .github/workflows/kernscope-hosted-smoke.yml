@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: kernscope-hosted-smoke
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   smoke:
@@ -81,18 +81,25 @@ jobs:
           services:
             mysql:
               ports: ['127.0.0.1:3306:3306']
+              healthcheck:
+                test: ['CMD', 'mysql', '--host=127.0.0.1', '--user=benchmark', '--password=benchmark_only_password', 'monitor_db', '-e', 'SELECT COUNT(*) FROM server_performance']
+                start_period: 30s
           YAML
+          rows=0
           cleanup() {
             if [[ -n "${worker_pid:-}" ]]; then sudo -n kill -TERM "$worker_pid" 2>/dev/null || true; fi
             if [[ -n "${manager_pid:-}" ]]; then kill "$manager_pid" 2>/dev/null || true; fi
             for log in manager worker; do
               if test -f "$RUNNER_TEMP/$log.log"; then tail -n 65 "$RUNNER_TEMP/$log.log"; fi
             done
+            if [[ "$rows" = 0 ]]; then "${compose[@]}" logs --tail 35 mysql 2>&1 || true; fi
             "${compose[@]}" down --volumes >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
           if systemctl is-active --quiet mysql.service; then sudo systemctl stop mysql.service; fi
           "${compose[@]}" up -d --wait --wait-timeout 120 mysql
+          "${compose[@]}" exec -T -e MYSQL_PWD=benchmark_only_password mysql \
+            mysql -ubenchmark -N monitor_db -e 'SELECT VERSION();'
           MONITOR_MYSQL_HOST=127.0.0.1 MONITOR_MYSQL_USER=benchmark \
             MONITOR_MYSQL_PASSWORD=benchmark_only_password MONITOR_MYSQL_DATABASE=monitor_db \
             ./build-hosted/manager/manager 127.0.0.1:50051 > "$RUNNER_TEMP/manager.log" 2>&1 &
@@ -103,7 +110,6 @@ jobs:
             timeout --signal=TERM 75 ./build-hosted/worker/worker 127.0.0.1:50051 1 \
             > "$RUNNER_TEMP/worker.log" 2>&1 &
           worker_pid=$!
-          rows=0
           for attempt in {1..20}; do
             sleep 2
             rows=$("${compose[@]}" exec -T -e MYSQL_PWD=benchmark_only_password mysql \
