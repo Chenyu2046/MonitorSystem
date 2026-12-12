@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -187,6 +188,13 @@ class HostManager {
       std::uint64_t incident_id) const;
   std::vector<diagnostics::IncidentRecord> GetActiveIncidents(
       const std::string& server_name = {}) const;
+  // Signed SQL BIGINT never uses the top bit. Reserve it for memory-only
+  // identifiers so a historical SQL id cannot name an unrelated incident.
+  static constexpr std::uint64_t kMemoryIncidentIdBit = std::uint64_t{1} << 63;
+  std::uint64_t PublishIncidentId(std::uint64_t memory_id) const;
+  std::optional<std::uint64_t> ResolveSqlIncidentId(std::uint64_t api_id) const;
+  std::optional<diagnostics::IncidentRecord> GetIncidentForFallback(
+      std::uint64_t api_id) const;
   bool IsDiagnosticPersistenceDegraded() const {
     return diagnostic_persistence_state_.IsDegraded();
   }
@@ -258,6 +266,15 @@ class HostManager {
   diagnostics::EvidenceBuilder evidence_builder_;
   diagnostics::RootCauseEngine root_cause_engine_;
   diagnostics::IncidentStore incident_store_;
+  void RememberCommittedIncidentId(std::uint64_t memory_id, std::uint64_t sql_id);
+  mutable std::mutex incident_ids_mutex_;
+  std::unordered_map<std::uint64_t, std::uint64_t> memory_to_sql_;
+  std::unordered_map<std::uint64_t, std::uint64_t> sql_to_memory_;
+  std::deque<std::uint64_t> incident_id_order_;
+
+  // Only the persistence worker accesses this bounded, process-local buffer.
+  std::map<std::uint64_t, diagnostics::IncidentRecord> incident_retry_;
+  std::chrono::steady_clock::time_point next_incident_retry_{};
   diagnostics::DiagnosticPersistence diagnostic_persistence_;
   DiagnosticPersistenceState diagnostic_persistence_state_;
 };
