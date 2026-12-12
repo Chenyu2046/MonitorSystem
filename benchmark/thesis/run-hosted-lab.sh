@@ -44,7 +44,8 @@ python3 benchmark/thesis/preflight.py --role manager --require-network --out "$o
 { date -u --iso-8601=seconds; lscpu; free -b; lsblk -o NAME,TYPE,SIZE,ROTA,FSTYPE; uname -srvmo; } > "$out/runner.txt"
 # Freeze these criteria before collecting data.
 cat > "$out/preregistered.txt" <<'EOF'
-Diagnostic windows: normal 35/30/50 s; cpu 45/45/95 s; memory/disk/network 35/30/55 s.
+Diagnostic windows: normal 50/30/50 s; cpu 60/45/95 s; memory/disk/network 50/30/55 s.
+Lab Manager config: HEALTH_MIN_HISTORY_SEC=30 (production default 300s); default 30 minimum samples is unchanged. This compares the statistic in its ready state on a short runner, not production cold-start behavior.
 Static: CPU >=80%, memory >=85%, disk >=90%, network >=90000 KiB/s. Statistical: anomaly >=0.7. Guard: 1s.
 Expected classes: CPU_SATURATION, MEMORY_PRESSURE, DISK_IO_SATURATION, NETWORK_STACK_PRESSURE.
 Tests intentionally limit faults: CPU <=4 Worker stressors; memory <=2048 MiB; scratch fio 64 MiB and queue depth 1; TCP <=100 Mbps into an isolated veth namespace, no external peer.
@@ -59,7 +60,7 @@ npm --prefix web_dashboard_example ci --ignore-scripts
 # The rebooted Manager starts with fresh in-memory detector state for each diagnosis trial.
 start_manager() {
   local trial=$1
-  MONITOR_MYSQL_HOST=127.0.0.1 MONITOR_MYSQL_USER=benchmark \
+  HEALTH_MIN_HISTORY_SEC=30 MONITOR_MYSQL_HOST=127.0.0.1 MONITOR_MYSQL_USER=benchmark \
     MONITOR_MYSQL_PASSWORD=benchmark_only_password MONITOR_MYSQL_DATABASE=monitor_db \
     ./build-hosted/manager/manager 127.0.0.1:50051 > "$out/$trial-manager.log" 2>&1 &
   manager_job=$!
@@ -104,10 +105,10 @@ declare -A trigger=([cpu]=cpu_percent [memory]=mem_used_percent [disk]=disk_util
 printf 'trial\tworkload_exit\treport_exit\n' > "$out/status.tsv"
 for case in normal cpu memory disk network; do
   trial="fault-$case"
-  options=() bounds=(--baseline 35 --fault 30 --recovery 55)
+  options=() bounds=(--baseline 50 --fault 30 --recovery 55)
   case "$case" in
-    normal) bounds=(--baseline 35 --fault 30 --recovery 50);;
-    cpu) options=(--cpu-workers "$(nproc | awk '{print ($1<4?$1:4)}')"); bounds=(--baseline 45 --fault 45 --recovery 95);;
+    normal) bounds=(--baseline 50 --fault 30 --recovery 50);;
+    cpu) options=(--cpu-workers "$(nproc | awk '{print ($1<4?$1:4)}')"); bounds=(--baseline 60 --fault 45 --recovery 95);;
     memory) options=(--memory-mib 2048);;
     disk) options=(--fio-dir "$work" --fio-mib 64);;
     network)
