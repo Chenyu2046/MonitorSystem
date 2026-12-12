@@ -22,7 +22,7 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=2 update
           sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends \
-            build-essential clang-18 libbpf-dev libelf-dev zlib1g-dev
+            build-essential clang-18 libbpf-dev libelf-dev zlib1g-dev protobuf-compiler libprotobuf-dev
           if ! command -v bpftool >/dev/null || ! bpftool version; then
             sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)"
           fi
@@ -32,15 +32,17 @@ jobs:
         run: |
           base=e5dc4925a17ef0e84ac0e37ecccc6614b334093c
           git worktree add --detach "$RUNNER_TEMP/baseline" "$base"
+          mkdir -p "$RUNNER_TEMP/protogen"
+          protoc -Iproto --cpp_out="$RUNNER_TEMP/protogen" proto/*.proto
           export CLANG=clang-18
           make -C worker/src/ebpf -j2 .output/tcp_diag.bpf.o .output/block_io_diag.bpf.o \
             .output/sched_diag.bpf.o .output/oncpu_profile.bpf.o .output/offcpu_profile.bpf.o
           for kind in baseline fixed; do
             src=.
             if [[ "$kind" = baseline ]]; then src="$RUNNER_TEMP/baseline"; fi
-            g++ -O2 -g -std=c++17 -DENABLE_EBPF=1 -I"$src/worker/include" \
+            g++ -O2 -g -std=c++17 -DENABLE_EBPF=1 -I"$src/worker/include" -I"$RUNNER_TEMP/protogen" \
               worker/tests/probe_reconcile_live.cpp "$src/worker/src/diagnostics/probe_controller.cpp" \
-              "$src/worker/src/diagnostics/profile_session.cpp" -lbpf -lelf -lz -o "$RUNNER_TEMP/$kind-probe"
+              "$src/worker/src/diagnostics/profile_session.cpp" -lbpf -lelf -lz -lprotobuf -o "$RUNNER_TEMP/$kind-probe"
           done
       - name: Verify actual kernel attachments with baseline and fix
         shell: bash
