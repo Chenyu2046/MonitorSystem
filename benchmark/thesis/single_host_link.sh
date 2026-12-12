@@ -66,14 +66,6 @@ uid=$(id -u); gid=$(id -g)
 export LINK_UID="$uid" LINK_GID="$gid"
 ns_user=(sudo -n ip netns exec "$ns" setpriv "--reuid=$uid" "--regid=$gid" --clear-groups)
 # Unthrottled one TCP stream, 4-second windows, sequential, VM-local only; no external target.
-for i in 1 2 3; do
-  for direction in forward reverse; do
-    args=()
-    [[ "$direction" = forward ]] || args+=(-R)
-    python3 benchmark/thesis/single_host_link.py iperf --ns "$ns" --server "$server" \
-        --client "$client" --out "$out" --id "$direction-$i" --direction "$direction"
-  done
-done
 cat >"$RUNNER_TEMP/compose-link.yml" <<'YAML'
 services:
   mysql:
@@ -88,13 +80,5 @@ cid=$("${compose[@]}" ps -q mysql)
 db_pid=$(docker inspect -f '{{.State.Pid}}' "$cid")
 "${compose[@]}" exec -T -e MYSQL_PWD=benchmark_only_password mysql mysql -ubenchmark -N monitor_db -e 'SELECT VERSION()' >"$out/mysql-version.txt"
 mod_result=unavailable
-if { test -e "/lib/modules/$(uname -r)/build/Makefile" || sudo -n apt-get -y --no-install-recommends install "linux-headers-$(uname -r)"; } &&
-   make -C worker/src/kmod -j2 &&
-   sudo -n insmod worker/src/kmod/softirq_collector.ko &&
-   sudo -n insmod worker/src/kmod/cpu_stat_collector.ko &&
-   sudo -n udevadm settle --timeout=10 &&
-   test -c /dev/cpu_softirq_monitor && test -c /dev/cpu_stat_monitor; then
-    mod_result=ready
-fi
 python3 benchmark/thesis/single_host_link.py runs --out "$out" --ns "$ns" \
-  --server "$server" --client "$client" --container "$cid" --db-pid "$db_pid" --devices "$mod_result"
+  --server "$server" --client "$client" --container "$cid" --db-pid "$db_pid" --devices "$mod_result" --refine
