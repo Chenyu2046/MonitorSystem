@@ -11,6 +11,7 @@
 #include "diagnostics/evidence_type_codec.h"
 #include "health/top_signal_codec.h"
 #include "mysql_schema.h"
+#include "mysql_timeout_config.h"
 
 #include <algorithm>
 #include <array>
@@ -147,32 +148,12 @@ bool QueryManager::Init(const std::string& host, const std::string& user,
     return true;
   }
 
-  conn_ = mysql_init(nullptr);
-  if (!conn_) {
-    std::cerr << "QueryManager: mysql_init failed" << std::endl;
-    return false;
-  }
-
-  if (!mysql_real_connect(conn_, host.c_str(), user.c_str(), password.c_str(),
-                          database.c_str(), 0, nullptr, 0)) {
-    std::cerr << "QueryManager: mysql_real_connect failed: "
-              << mysql_error(conn_) << std::endl;
-    mysql_close(conn_);
-    conn_ = nullptr;
-    return false;
-  }
-
-  // 设置字符集
-  mysql_set_character_set(conn_, "utf8mb4");
-  if (!EnsureOrdinarySchemaReady(conn_)) {
-    std::cerr << "QueryManager: incompatible ordinary schema" << std::endl;
-    mysql_close(conn_);
-    conn_ = nullptr;
-    return false;
-  }
-  initialized_ = true;
-  std::cout << "QueryManager: MySQL connection initialized" << std::endl;
-  return true;
+  host_ = host;
+  user_ = user;
+  password_ = password;
+  database_ = database;
+  initialized_ = ConnectLocked(true);
+  return initialized_;
 #else
   (void)host;
   (void)user;
@@ -182,6 +163,42 @@ bool QueryManager::Init(const std::string& host, const std::string& user,
   return false;
 #endif
 }
+
+#ifdef ENABLE_MYSQL
+bool QueryManager::ConnectLocked(bool validate_schema) {
+  conn_ = mysql_init(nullptr);
+  if (!conn_) return false;
+  if (!ApplyMysqlTimeouts(conn_, GetMysqlTimeoutConfig(), "QueryManager") ||
+      !mysql_real_connect(conn_, host_.c_str(), user_.c_str(), password_.c_str(),
+                          database_.c_str(), 0, nullptr, 0) ||
+      mysql_set_character_set(conn_, "utf8mb4") != 0 ||
+      (validate_schema && !EnsureOrdinarySchemaReady(conn_))) {
+    mysql_close(conn_);
+    conn_ = nullptr;
+    return false;
+  }
+  return true;
+}
+
+bool QueryManager::EnsureIncidentConnectionLocked() {
+  if (!initialized_) return false;
+  if (conn_) return true;
+  const auto now = std::chrono::steady_clock::now();
+  if (now < reconnect_at_) return false;
+  reconnect_at_ = now + std::chrono::seconds(1);
+  if (!ConnectLocked(false)) return false;
+  std::clog << "QueryManager: incident SQL connection restored" << std::endl;
+  return true;
+}
+
+void QueryManager::IncidentReadFailedLocked() {
+  std::clog << "QueryManager: incident SQL read unavailable; error="
+            << (conn_ ? mysql_errno(conn_) : 0) << std::endl;
+  if (conn_) mysql_close(conn_);
+  conn_ = nullptr;
+  reconnect_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+}
+#endif
 
 void QueryManager::Close() {
 #ifdef ENABLE_MYSQL
@@ -1261,17 +1278,15 @@ std::vector<SoftIrqDetailRecord> QueryManager::QuerySoftIrqDetail(
   return records;
 }
 
-std::vector<diagnostics::IncidentRecord> QueryManager::QueryIncidents(
+std::optional<IncidentPage> QueryManager::QueryIncidents(
     const std::string& server_name, const TimeRange& time_range,
     const std::string& root_cause, const std::string& severity, int page,
-    int page_size, int* total_count) {
-  std::vector<diagnostics::IncidentRecord> records;
+    int page_size) {
+  IncidentPage output;
+  auto& records = output.records;
 #ifdef ENABLE_MYSQL
   std::lock_guard<std::mutex> lock(mtx_);
-  if (!initialized_ || !conn_) {
-    if (total_count) *total_count = 0;
-    return records;
-  }
+  if (!EnsureIncidentConnectionLocked()) return std::nullopt;
 
   std::ostringstream where;
   if (!server_name.empty()) {
@@ -1296,24 +1311,41 @@ std::vector<diagnostics::IncidentRecord> QueryManager::QueryIncidents(
   }
 
   const std::string base = " FROM diagnostic_incident WHERE 1=1" + where.str();
-  if (total_count) {
-    *total_count = GetTotalCount("SELECT COUNT(*)" + base);
+  const std::string count_sql = "SELECT COUNT(*)" + base;
+  if (mysql_query(conn_, count_sql.c_str()) != 0) {
+    IncidentReadFailedLocked();
+    return std::nullopt;
+  }
+  MYSQL_RES* count_result = mysql_store_result(conn_);
+  if (!count_result) {
+    IncidentReadFailedLocked();
+    return std::nullopt;
+  }
+  MYSQL_ROW count_row = mysql_fetch_row(count_result);
+  const bool count_valid = count_row && count_row[0];
+  if (count_valid) output.total_count = std::atoi(count_row[0]);
+  mysql_free_result(count_result);
+  if (!count_valid) {
+    IncidentReadFailedLocked();
+    return std::nullopt;
   }
   page = std::max(1, page);
   page_size = std::clamp(page_size, 1, 1000);
-  const int offset = (page - 1) * page_size;
+  const auto offset = static_cast<std::int64_t>(page - 1) * page_size;
   std::ostringstream sql;
   sql << "SELECT id, host_name, severity, state, start_time, end_time, "
          "root_cause, confidence, summary"
       << base << " ORDER BY start_time DESC LIMIT " << page_size << " OFFSET "
       << offset;
   if (mysql_query(conn_, sql.str().c_str()) != 0) {
-    std::cerr << "QueryManager: incident query failed: " << mysql_error(conn_)
-              << std::endl;
-    return records;
+    IncidentReadFailedLocked();
+    return std::nullopt;
   }
   MYSQL_RES* result = mysql_store_result(conn_);
-  if (!result) return records;
+  if (!result) {
+    IncidentReadFailedLocked();
+    return std::nullopt;
+  }
   MYSQL_ROW row;
   while ((row = mysql_fetch_row(result))) {
     diagnostics::IncidentRecord incident;
@@ -1348,37 +1380,13 @@ std::vector<diagnostics::IncidentRecord> QueryManager::QueryIncidents(
     incident.root_causes.push_back(std::move(cause));
     records.push_back(std::move(incident));
   }
+  const bool rows_ok = mysql_errno(conn_) == 0;
   mysql_free_result(result);
-  for (auto& incident : records) {
-    std::ostringstream evidence_sql;
-    evidence_sql << "SELECT evidence_type, source, target, metric, value, "
-                    "unit, severity, detail, event_time FROM "
-                    "diagnostic_evidence WHERE incident_id="
-                 << incident.id << " ORDER BY id";
-    if (mysql_query(conn_, evidence_sql.str().c_str()) != 0) continue;
-    MYSQL_RES* evidence_result = mysql_store_result(conn_);
-    if (!evidence_result) continue;
-    MYSQL_ROW evidence_row;
-    while ((evidence_row = mysql_fetch_row(evidence_result))) {
-      const std::string type_name = evidence_row[0] ? evidence_row[0] : "";
-      const auto parsed_type = diagnostics::ParseEvidenceType(type_name);
-      if (!parsed_type) continue;
-      diagnostics::Evidence evidence;
-      evidence.type = *parsed_type;
-      evidence.source = evidence_row[1] ? evidence_row[1] : "";
-      evidence.target = evidence_row[2] ? evidence_row[2] : "";
-      evidence.id = evidence_row[3] ? evidence_row[3] : "";
-      evidence.value = evidence_row[4] ? std::atof(evidence_row[4]) : 0.0;
-      evidence.unit = evidence_row[5] ? evidence_row[5] : "";
-      evidence.severity = evidence_row[6] ? std::atof(evidence_row[6]) : 0.0;
-      evidence.detail = evidence_row[7] ? evidence_row[7] : "";
-      evidence.timestamp =
-          evidence_row[8] ? ParseTime(evidence_row[8]) : incident.start_time;
-      incident.evidence.push_back(std::move(evidence));
-    }
-    mysql_free_result(evidence_result);
+  if (!rows_ok || !LoadIncidentDetails(&records)) {
+    IncidentReadFailedLocked();
+    return std::nullopt;
   }
-  LoadIncidentDetails(&records);
+  return output;
 #else
   (void)server_name;
   (void)time_range;
@@ -1386,22 +1394,22 @@ std::vector<diagnostics::IncidentRecord> QueryManager::QueryIncidents(
   (void)severity;
   (void)page;
   (void)page_size;
-  if (total_count) *total_count = 0;
+  return std::nullopt;
 #endif
-  return records;
 }
 
 #ifdef ENABLE_MYSQL
-void QueryManager::LoadIncidentDetails(
+bool QueryManager::LoadIncidentDetails(
     std::vector<diagnostics::IncidentRecord>* incidents) {
   for (auto& incident : *incidents) {
     std::ostringstream root_sql;
     root_sql << "SELECT root_cause, confidence, evidence_ids, summary "
                 "FROM diagnostic_root_cause WHERE incident_id="
              << incident.id << " ORDER BY ordinal";
-    if (mysql_query(conn_, root_sql.str().c_str()) == 0) {
-      MYSQL_RES* root_result = mysql_store_result(conn_);
-      if (root_result) {
+    if (mysql_query(conn_, root_sql.str().c_str()) != 0) return false;
+    MYSQL_RES* root_result = mysql_store_result(conn_);
+    if (!root_result) return false;
+    {
         std::vector<diagnostics::RootCause> root_causes;
         MYSQL_ROW root_row;
         while ((root_row = mysql_fetch_row(root_result))) {
@@ -1412,22 +1420,21 @@ void QueryManager::LoadIncidentDetails(
           cause.summary = root_row[3] ? root_row[3] : "";
           root_causes.push_back(std::move(cause));
         }
+        const bool root_ok = mysql_errno(conn_) == 0;
         mysql_free_result(root_result);
+        if (!root_ok) return false;
         if (!root_causes.empty()) {
           incident.root_causes = std::move(root_causes);
         }
-      }
     }
-
-    if (!incident.evidence.empty()) continue;
     std::ostringstream evidence_sql;
     evidence_sql << "SELECT evidence_type, source, target, metric, value, "
                     "unit, severity, detail, event_time FROM "
                     "diagnostic_evidence WHERE incident_id="
                  << incident.id << " ORDER BY id";
-    if (mysql_query(conn_, evidence_sql.str().c_str()) != 0) continue;
+    if (mysql_query(conn_, evidence_sql.str().c_str()) != 0) return false;
     MYSQL_RES* evidence_result = mysql_store_result(conn_);
-    if (!evidence_result) continue;
+    if (!evidence_result) return false;
     MYSQL_ROW evidence_row;
     while ((evidence_row = mysql_fetch_row(evidence_result))) {
       diagnostics::Evidence evidence;
@@ -1447,26 +1454,38 @@ void QueryManager::LoadIncidentDetails(
                                : incident.start_time;
       incident.evidence.push_back(std::move(evidence));
     }
+    const bool evidence_ok = mysql_errno(conn_) == 0;
     mysql_free_result(evidence_result);
+    if (!evidence_ok) return false;
   }
+  return true;
 }
 #endif
 
-std::optional<diagnostics::IncidentRecord> QueryManager::QueryIncident(
+std::optional<IncidentDetail> QueryManager::QueryIncident(
     std::uint64_t incident_id) {
 #ifdef ENABLE_MYSQL
   std::lock_guard<std::mutex> lock(mtx_);
-  if (!initialized_ || !conn_) return std::nullopt;
+  if (!EnsureIncidentConnectionLocked()) return std::nullopt;
   std::ostringstream sql;
   sql << "SELECT id, host_name, severity, state, start_time, end_time, "
          "root_cause, confidence, summary FROM diagnostic_incident WHERE id="
       << incident_id;
-  if (mysql_query(conn_, sql.str().c_str()) != 0) return std::nullopt;
+  if (mysql_query(conn_, sql.str().c_str()) != 0) {
+    IncidentReadFailedLocked();
+    return std::nullopt;
+  }
   MYSQL_RES* result = mysql_store_result(conn_);
-  if (!result) return std::nullopt;
+  if (!result) {
+    IncidentReadFailedLocked();
+    return std::nullopt;
+  }
   MYSQL_ROW row = mysql_fetch_row(result);
   if (!row) {
+    const bool missing = mysql_errno(conn_) == 0;
     mysql_free_result(result);
+    if (missing) return IncidentDetail{};
+    IncidentReadFailedLocked();
     return std::nullopt;
   }
   diagnostics::IncidentRecord incident;
@@ -1486,20 +1505,23 @@ std::optional<diagnostics::IncidentRecord> QueryManager::QueryIncident(
   mysql_free_result(result);
   std::vector<diagnostics::IncidentRecord> records;
   records.push_back(std::move(incident));
-  LoadIncidentDetails(&records);
-  return records.front();
+  if (!LoadIncidentDetails(&records)) {
+    IncidentReadFailedLocked();
+    return std::nullopt;
+  }
+  return IncidentDetail{std::move(records.front())};
 #else
   (void)incident_id;
   return std::nullopt;
 #endif
 }
 
-std::vector<diagnostics::IncidentRecord> QueryManager::QueryActiveIncidents(
+std::optional<std::vector<diagnostics::IncidentRecord>> QueryManager::QueryActiveIncidents(
     const std::string& server_name) {
   std::vector<diagnostics::IncidentRecord> records;
 #ifdef ENABLE_MYSQL
   std::lock_guard<std::mutex> lock(mtx_);
-  if (!initialized_ || !conn_) return records;
+  if (!EnsureIncidentConnectionLocked()) return std::nullopt;
   std::ostringstream sql;
   sql << "SELECT id, host_name, severity, state, start_time, root_cause, "
          "confidence, summary FROM diagnostic_incident WHERE end_time IS NULL";
@@ -1507,9 +1529,15 @@ std::vector<diagnostics::IncidentRecord> QueryManager::QueryActiveIncidents(
     sql << " AND host_name='" << EscapeSql(conn_, server_name) << "'";
   }
   sql << " ORDER BY start_time DESC";
-  if (mysql_query(conn_, sql.str().c_str()) != 0) return records;
+  if (mysql_query(conn_, sql.str().c_str()) != 0) {
+    IncidentReadFailedLocked();
+    return std::nullopt;
+  }
   MYSQL_RES* result = mysql_store_result(conn_);
-  if (!result) return records;
+  if (!result) {
+    IncidentReadFailedLocked();
+    return std::nullopt;
+  }
   MYSQL_ROW row;
   while ((row = mysql_fetch_row(result))) {
     diagnostics::IncidentRecord incident;
@@ -1539,12 +1567,17 @@ std::vector<diagnostics::IncidentRecord> QueryManager::QueryActiveIncidents(
     incident.root_causes.push_back(std::move(cause));
     records.push_back(std::move(incident));
   }
+  const bool rows_ok = mysql_errno(conn_) == 0;
   mysql_free_result(result);
-  LoadIncidentDetails(&records);
+  if (!rows_ok || !LoadIncidentDetails(&records)) {
+    IncidentReadFailedLocked();
+    return std::nullopt;
+  }
+  return records;
 #else
   (void)server_name;
+  return std::nullopt;
 #endif
-  return records;
 }
 
 }  // namespace monitor
