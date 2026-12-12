@@ -1,0 +1,63 @@
+name: KernScope hosted ingress map A/B
+on:
+  push:
+    branches: [bench/thesis-evidence]
+    paths:
+      - '.github/workflows/kernscope-hosted-map.yml'
+      - 'benchmark/ebpf/map-update-ab/run_hosted.py'
+permissions:
+  contents: read
+concurrency:
+  group: kernscope-hosted-map
+  cancel-in-progress: true
+jobs:
+  ingress-map:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install build and isolated traffic tools
+        shell: bash
+        run: |
+          sudo -n true
+          echo 'iperf3 iperf3/start_daemon boolean false' | sudo debconf-set-selections
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential clang-18 libbpf-dev libelf-dev zlib1g-dev iproute2 ethtool iperf3
+          if ! command -v bpftool >/dev/null || ! bpftool version; then
+            sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)"
+          fi
+      - name: Build repository ingress A/B programs and loader
+        shell: bash
+        run: |
+          PATH="/usr/lib/llvm-18/bin:$PATH" OUT_DIR="$RUNNER_TEMP/kernscope-map-bin" \
+            bash benchmark/ebpf/map-update-ab/build.sh
+          python3 -m py_compile benchmark/ebpf/map-update-ab/run_hosted.py
+      - name: Run six paired real eBPF windows
+        shell: bash
+        run: |
+          sudo -n python3 benchmark/ebpf/map-update-ab/run_hosted.py \
+            --bins "$RUNNER_TEMP/kernscope-map-bin" --out "$RUNNER_TEMP/kernscope-map-evidence"
+          printf '### TC ingress (one hosted VM; isolated veth)\n\n' >> "$GITHUB_STEP_SUMMARY"
+          python3 - "$RUNNER_TEMP/kernscope-map-evidence/summary.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          groups = json.load(open(sys.argv[1]))
+          print("| UDP streams | HASH ns/hook | PERCPU_HASH ns/hook | Paired median reduction | HASH byte/packet bias | PERCPU byte/packet bias |")
+          print("| --- | ---: | ---: | ---: | ---: | ---: |")
+          for r in groups:
+              h, p = r["global"], r["percpu"]
+              print(f"| {r['streams']} | {h['median_ns_per_invocation']:.2f} | {p['median_ns_per_invocation']:.2f} | "
+                    f"{r['median_matched_cost_reduction_pct']:+.2f}% | "
+                    f"{h['median_bytes_bias_pct']:+.2f}% / {h['median_packets_bias_pct']:+.2f}% | "
+                    f"{p['median_bytes_bias_pct']:+.2f}% / {p['median_packets_bias_pct']:+.2f}% |")
+          print("\nThree matched pairs per stream count. Positive reduction favors PERCPU_HASH. Ingress only, not dual-VM or physical link.")
+          PY
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernscope-ingress-map-raw
+          path: ${{ runner.temp }}/kernscope-map-evidence
+          if-no-files-found: ignore
+          retention-days: 3
