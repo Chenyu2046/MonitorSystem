@@ -259,9 +259,6 @@ class QueryManager {
 
   bool IsInitialized();
 
-  /** Return whether the diagnostic read connection is currently usable. */
-  bool CanReadDiagnostics();
-
   /** @brief 检查 start_time 不晚于 end_time。 */
   bool ValidateTimeRange(const TimeRange& range) const;
 
@@ -344,7 +341,6 @@ class QueryManager {
   MYSQL* conn_ = nullptr;
 #endif
   std::mutex mtx_;
-  bool diagnostic_read_reachable_ = true;
   bool initialized_ = false;
 };
 
