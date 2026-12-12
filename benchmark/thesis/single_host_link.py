@@ -61,7 +61,8 @@ def run_iperf(a):
             j = json.loads(raw)
             meta["status"] = r.returncode
             meta["receiver_gbps"] = (j.get("end", {}).get("sum_received", {}).get("bits_per_second", 0) / 1e9)
-            if r.returncode or not meta["receiver_gbps"]:
+            print("veth iperf receive", a.id, meta["receiver_gbps"], "Gb/s", flush=True)
+        if r.returncode or not meta["receiver_gbps"]:
                 raise RuntimeError(j.get("error") or r.stderr or "empty result")
         finally:
             stop(process)
@@ -111,15 +112,21 @@ def start_manager(a, bind, log):
     with log.open("w") as f:
         f.write("$ " + shlex.join(cmd) + "\n"); f.flush()
         p=sp.Popen(cmd, stdout=f, stderr=sp.STDOUT, env=env)
-    # Check listening socket without emitting unintended traffic on routed interfaces.
-    for _ in range(50):
+    # Verify the service from the actual caller side. This handles IPv4-mapped
+    # listeners and tests the firewall/namespace path, not just a log string.
+    probe = ["python3", "-c", "import socket,sys; socket.create_connection((sys.argv[1], 50051), .3).close()", bind]
+    if bind != "127.0.0.1":
+        probe = client(a, *probe)
+    for _ in range(30):
         if p.poll() is not None:
             raise RuntimeError(log.read_text()[-2000:])
-        if bind + ":50051" in sp.check_output(["ss","-Hltn"], text=True):
+        result = sp.run(probe, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=2)
+        if result.returncode == 0:
             return p
         time.sleep(.2)
     stop(p)
-    raise RuntimeError("Manager failed numeric socket readiness for " + bind + ": " + log.read_text()[-1500:])
+    raise RuntimeError("Manager failed functional loopback/veth readiness for " + bind +
+                       ": " + result.stderr[-400:] + "\n" + log.read_text()[-1000:])
 
 def rank_ms(values, q):
     return sorted(values)[max(0, math.ceil(len(values)*q)-1)]/1000 if values else None
