@@ -55,8 +55,8 @@ async function main() {
     "react-dom.development.js": "react-dom/umd/react-dom.development.js",
     "babel.min.js": "@babel/standalone/babel.min.js",
     "material-ui.development.js": "@mui/material/umd/material-ui.development.js",
-    "emotion-react.umd.min.js": "@emotion/react/umd/emotion-react.umd.min.js",
-    "emotion-styled.umd.min.js": "@emotion/styled/umd/emotion-styled.umd.min.js",
+    "emotion-react.umd.min.js": "@emotion/react/dist/emotion-react.umd.min.js",
+    "emotion-styled.umd.min.js": "@emotion/styled/dist/emotion-styled.umd.min.js",
     "prop-types.min.js": "prop-types/prop-types.min.js",
     "Recharts.js": "recharts/umd/Recharts.js",
     "axios.min.js": "axios/dist/axios.min.js",
@@ -71,8 +71,13 @@ async function main() {
       const file = path.basename(url.pathname);
       if (url.hostname === "unpkg.com" && umd[file]) {
         const local = path.join(__dirname, "node_modules", umd[file]);
-        const body = await fs.readFile(local);
-        await route.fulfill({body, contentType: "application/javascript", headers: {"access-control-allow-origin":"*"}});
+        try {
+          const body = await fs.readFile(local);
+          await route.fulfill({body, contentType: "application/javascript", headers: {"access-control-allow-origin":"*"}});
+        } catch (err) {
+          console.log("Static dependency unavailable:", file, err.code || err.message);
+          await route.abort();
+        }
       } else if (url.hostname === "fonts.googleapis.com") {
         await route.fulfill({body:"#root{font-family:Arial,'Noto Sans CJK SC',sans-serif}",contentType:"text/css"});
       } else {
