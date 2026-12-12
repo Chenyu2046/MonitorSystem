@@ -1,0 +1,108 @@
+name: KernScope hosted MySQL fallback experiment
+
+on:
+  push:
+    branches: [bench/thesis-evidence]
+    paths: ['.github/workflows/kernscope-hosted-fallback.yml', 'benchmark/thesis/hosted_fallback.py']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernscope-hosted-fallback
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Inspect runner and install build dependencies
+        shell: bash
+        run: |
+          uname -srvmo
+          nproc
+          free -m
+          df -h .
+          sudo -n true
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            build-essential clang-18 cmake ninja-build pkg-config kmod stress-ng \
+            libbpf-dev libelf-dev zlib1g-dev libgrpc++-dev libprotobuf-dev \
+            protobuf-compiler protobuf-compiler-grpc libmysqlclient-dev
+      - name: Check matching kernel headers and compile modules
+        id: modules
+        shell: bash
+        run: |
+          if ! test -e "/lib/modules/$(uname -r)/build/Makefile"; then
+            sudo apt-get install -y --no-install-recommends "linux-headers-$(uname -r)"
+          fi
+          make -C worker/src/kmod -j2
+      - name: Build native Worker, Manager and unit tests with eBPF
+        id: build
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          test -r /sys/kernel/btf/vmlinux
+          if ! command -v bpftool >/dev/null || ! bpftool version; then
+            sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)"
+          fi
+          export CLANG=clang-18
+          cmake -S . -B build-hosted -G Ninja -DBUILD_MANAGER=ON -DENABLE_MYSQL=ON \
+            -DBUILD_BENCHMARK=OFF -DENABLE_EBPF=ON -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build-hosted --parallel 2
+          make -C worker/src/ebpf -j2 \
+            .output/tcp_diag.bpf.o .output/block_io_diag.bpf.o .output/sched_diag.bpf.o
+          ctest --test-dir build-hosted --output-on-failure
+      - name: Verify both kernel devices
+        id: devices
+        if: steps.modules.outcome == 'success'
+        shell: bash
+        run: |
+          sudo insmod worker/src/kmod/softirq_collector.ko
+          sudo insmod worker/src/kmod/cpu_stat_collector.ko
+          sudo udevadm settle --timeout=10
+          test -c /dev/cpu_stat_monitor
+          test -c /dev/cpu_softirq_monitor
+          echo 'PASS: both kernel modules loaded and character devices exist'
+
+      - name: Prepare isolated MySQL and Dashboard query bridge
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/recovery-compose.yml" <<'YAML'
+          services:
+            mysql:
+              ports: ['127.0.0.1:3306:3306']
+              healthcheck:
+                test: ['CMD', 'mysql', '--host=127.0.0.1', '--user=benchmark', '--password=benchmark_only_password', 'monitor_db', '-e', 'SELECT COUNT(*) FROM server_performance']
+                start_period: 30s
+          YAML
+          if systemctl is-active --quiet mysql.service; then sudo systemctl stop mysql.service; fi
+          docker compose -p kernscope-recovery -f docker-compose.benchmark.yml \
+            -f "$RUNNER_TEMP/recovery-compose.yml" up -d --wait --wait-timeout 120 mysql
+          npm --prefix web_dashboard_example ci --ignore-scripts
+      - name: Verify incident reads across isolated MySQL loss
+        shell: bash
+        run: |
+          python3 -m py_compile benchmark/thesis/hosted_fallback.py
+          python3 benchmark/thesis/hosted_fallback.py "$RUNNER_TEMP/recovery-evidence"
+      - name: Publish sanitized evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernscope-hosted-fallback
+          path: ${{ runner.temp }}/recovery-evidence
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Release isolated resources
+        if: always()
+        shell: bash
+        run: |
+          if test -r "$RUNNER_TEMP/recovery-compose.yml"; then
+            docker compose -p kernscope-recovery -f docker-compose.benchmark.yml \
+              -f "$RUNNER_TEMP/recovery-compose.yml" down --volumes
+          fi
+          sudo -n rmmod cpu_stat_collector softirq_collector 2>/dev/null || true
