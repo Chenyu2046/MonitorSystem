@@ -115,11 +115,11 @@ def start_manager(a, bind, log):
     for _ in range(50):
         if p.poll() is not None:
             raise RuntimeError(log.read_text()[-2000:])
-        if bind + ":50051" in sp.check_output(["ss","-Hlt"], text=True):
+        if bind + ":50051" in sp.check_output(["ss","-Hltn"], text=True):
             return p
         time.sleep(.2)
     stop(p)
-    raise RuntimeError("Manager failed to listen")
+    raise RuntimeError("Manager failed numeric socket readiness for " + bind + ": " + log.read_text()[-1500:])
 
 def rank_ms(values, q):
     return sorted(values)[max(0, math.ceil(len(values)*q)-1)]/1000 if values else None
