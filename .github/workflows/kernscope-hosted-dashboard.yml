@@ -1,0 +1,168 @@
+name: KernScope live dashboard evidence
+
+on:
+  push:
+    branches: [bench/thesis-evidence]
+    paths:
+      - '.github/workflows/kernscope-hosted-dashboard.yml'
+      - 'benchmark/thesis/capture_dashboard.js'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernscope-hosted-dashboard-evidence
+  cancel-in-progress: true
+
+jobs:
+  screenshots:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Inspect runner and install build dependencies
+        shell: bash
+        run: |
+          uname -srvmo
+          nproc
+          free -m
+          df -h .
+          sudo -n true
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            build-essential clang-18 cmake ninja-build pkg-config kmod \
+            libbpf-dev libelf-dev zlib1g-dev libgrpc++-dev libprotobuf-dev \
+            protobuf-compiler protobuf-compiler-grpc libmysqlclient-dev stress-ng socat fonts-noto-cjk
+      - name: Check matching kernel headers and compile modules
+        id: modules
+        shell: bash
+        run: |
+          if ! test -e "/lib/modules/$(uname -r)/build/Makefile"; then
+            sudo apt-get install -y --no-install-recommends "linux-headers-$(uname -r)"
+          fi
+          make -C worker/src/kmod -j2
+      - name: Build native Worker and Manager with eBPF
+        id: build
+        shell: bash
+        run: |
+          test -r /sys/kernel/btf/vmlinux
+          if ! command -v bpftool >/dev/null || ! bpftool version; then
+            sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)"
+          fi
+          export CLANG=clang-18
+          cmake -S . -B build-hosted -G Ninja -DBUILD_MANAGER=ON -DENABLE_MYSQL=ON \
+            -DBUILD_BENCHMARK=OFF -DENABLE_EBPF=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=OFF
+          cmake --build build-hosted --target worker manager --parallel 2
+          make -C worker/src/ebpf -j2 \
+            .output/tcp_diag.bpf.o .output/block_io_diag.bpf.o .output/sched_diag.bpf.o \
+            .output/oncpu_profile.bpf.o .output/offcpu_profile.bpf.o
+      - name: Verify both kernel devices
+        id: devices
+        if: steps.modules.outcome == 'success'
+        shell: bash
+        run: |
+          sudo insmod worker/src/kmod/softirq_collector.ko
+          sudo insmod worker/src/kmod/cpu_stat_collector.ko
+          sudo udevadm settle --timeout=10
+          test -c /dev/cpu_stat_monitor
+          test -c /dev/cpu_softirq_monitor
+          echo 'PASS: both kernel modules loaded and character devices exist'
+      - name: Install Dashboard and browser dependencies
+        shell: bash
+        run: |
+          npm --prefix web_dashboard_example ci --no-audit --no-fund
+          browser_dir="$RUNNER_TEMP/kernscope-browser"
+          mkdir -p "$browser_dir"
+          cp benchmark/thesis/capture_dashboard.js "$browser_dir/"
+          (
+            cd "$browser_dir"
+            npm install --no-save --no-audit --no-fund \
+              playwright@1.51.1 react@18.3.1 react-dom@18.3.1 @babel/standalone@7.26.10 \
+              @mui/material@5.15.11 @emotion/react@11.11.3 @emotion/styled@11.11.0 \
+              prop-types@15.8.1 recharts@2.10.3 axios@1.8.4
+            npx --no-install playwright install chromium
+            node --check capture_dashboard.js
+          )
+      - name: Collect live samples and capture privacy-checked screens
+        shell: bash
+        run: |
+          my_dir="$RUNNER_TEMP/kernscope-dashboard"
+          mkdir -p "$my_dir" "$RUNNER_TEMP/kernscope-screenshots"
+          compose=(docker compose -p kernscope-dashboard -f docker-compose.benchmark.yml -f "$my_dir/compose.yml")
+          cat > "$my_dir/compose.yml" <<'YAML'
+          services:
+            mysql:
+              ports: ['127.0.0.1:3306:3306']
+              healthcheck:
+                test: ['CMD', 'mysql', '--host=127.0.0.1', '--user=benchmark', '--password=benchmark_only_password', 'monitor_db', '-e', 'SELECT COUNT(*) FROM server_performance']
+                start_period: 30s
+          YAML
+          cleanup() {
+            sudo -n ip netns pids kernscope-evidence 2>/dev/null | xargs -r sudo -n kill -TERM || true
+            sudo -n ip netns del kernscope-evidence 2>/dev/null || true
+            for pid in "${relay_pid:-}" "${dashboard_pid:-}" "${manager_pid:-}"; do
+              if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; fi
+            done
+            "${compose[@]}" down --volumes >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          if systemctl is-active --quiet mysql.service; then sudo systemctl stop mysql.service; fi
+          "${compose[@]}" up -d --wait --wait-timeout 120 mysql
+          MONITOR_MYSQL_HOST=127.0.0.1 MONITOR_MYSQL_USER=benchmark \
+            MONITOR_MYSQL_PASSWORD=benchmark_only_password MONITOR_MYSQL_DATABASE=monitor_db \
+            ./build-hosted/manager/manager 127.0.0.1:50051 > "$my_dir/manager.log" 2>&1 &
+          manager_pid=$!
+          timeout 20 bash -c 'until (: >/dev/tcp/127.0.0.1/50051) 2>/dev/null; do sleep 1; done'
+          socat "UNIX-LISTEN:$my_dir/manager.sock,fork,mode=0600" "TCP:127.0.0.1:50051" &
+          relay_pid=$!
+          timeout 5 bash -c 'until test -S "$1"; do sleep .1; done' _ "$my_dir/manager.sock"
+          # Give the real Worker a neutral hostname and loopback-only network view.
+          # No host IP can enter captured UI. System CPU still comes from real kernel.
+          sudo ip netns add kernscope-evidence
+          sudo ip -n kernscope-evidence link set lo up
+          sudo ip netns exec kernscope-evidence socat \
+            "TCP-LISTEN:50051,bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:$my_dir/manager.sock" &
+          sudo ip netns exec kernscope-evidence unshare --uts bash -c '
+            hostname kernscope-lab
+            exec env KERNSCOPE_PROBE_MODE=adaptive KERNSCOPE_DIAGNOSTIC_LOG=1 \
+              KERNSCOPE_NORMAL_INTERVAL_MS=1000 KERNSCOPE_SUSPECT_INTERVAL_MS=1000 \
+              KERNSCOPE_DIAGNOSTIC_INTERVAL_MS=1000 timeout --signal=TERM 280 \
+              ./build-hosted/worker/worker 127.0.0.1:50051 1
+          ' > "$my_dir/worker.log" 2>&1 &
+          mkdir "$my_dir/config"
+          env -u APPDATA -u DEEPSEEK_API_KEY XDG_CONFIG_HOME="$my_dir/config" \
+            HOST=127.0.0.1 MANAGER_ADDRESS=127.0.0.1:50051 \
+            node web_dashboard_example/server.js > "$my_dir/dashboard.log" 2>&1 &
+          dashboard_pid=$!
+          timeout 20 bash -c 'until curl -fsS http://127.0.0.1:3000/api/overview >/dev/null 2>&1; do sleep 1; done'
+          sleep 55
+          row_count=$("${compose[@]}" exec -T -e MYSQL_PWD=benchmark_only_password mysql \
+            mysql -ubenchmark -N monitor_db -e "SELECT COUNT(*) FROM server_performance WHERE server_name='kernscope-lab';")
+          if [[ ! "$row_count" =~ ^[0-9]+$ ]] || (( row_count < 15 )); then
+            echo "::error::Not enough live samples before load (rows=$row_count)"
+            # These marker checks give a useful signal without publishing Worker routing data.
+            sed -n '/Failed to initialize\|Error starting\|failed to start\|All collectors unavailable/p' "$my_dir/worker.log" | head -n 8
+            exit 1
+          fi
+          fault_start=$(date --utc --iso-8601=seconds)
+          stress-ng --cpu "$(nproc)" --timeout 65s --metrics-brief
+          fault_end=$(date --utc --iso-8601=seconds)
+          sleep 50
+          export KERNSCOPE_SCREENSHOT_DIR="$RUNNER_TEMP/kernscope-screenshots"
+          printf -v KERNSCOPE_SCREENSHOT_PHASES '{"start":"%s","end":"%s"}' "$fault_start" "$fault_end"
+          export KERNSCOPE_SCREENSHOT_PHASES
+          node "$RUNNER_TEMP/kernscope-browser/capture_dashboard.js"
+      - name: Upload screenshots and small validation summary
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: kernscope-dashboard-live
+          path: ${{ runner.temp }}/kernscope-screenshots
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Unload lab modules
+        if: always()
+        shell: bash
+        run: sudo -n rmmod cpu_stat_collector softirq_collector 2>/dev/null || true
