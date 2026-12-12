@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 from pathlib import Path
 
 from hosted_recovery import (OUT, TMP, COMPOSE, get_http, incident_meta, port, run_command, mark, EVENTS)
@@ -23,7 +24,7 @@ async def trial():
         env = os.environ | {"MONITOR_MYSQL_HOST": "127.0.0.1", "MONITOR_MYSQL_USER": "benchmark",
                             "MONITOR_MYSQL_PASSWORD": "benchmark_only_password",
                             "MONITOR_MYSQL_DATABASE": "monitor_db", "KERNSCOPE_DIAGNOSTIC_LOG": "1"}
-        await launch(["./build-hosted/manager/manager", "127.0.0.1:50051"], "manager", env)
+        manager = await launch(["./build-hosted/manager/manager", "127.0.0.1:50051"], "manager", env)
         await port(50051)
         bff_env = {k: v for k, v in os.environ.items() if not k.startswith("DEEPSEEK")}
         bff_env.update(HOST="127.0.0.1", MANAGER_ADDRESS="127.0.0.1:50051",
@@ -50,29 +51,31 @@ async def trial():
         mark("cpu_load_started")
         before = None
         last_list = []
-        for _ in range(28):
-            await asyncio.sleep(2)
+        for _ in range(75):
+            await asyncio.sleep(1)
             try:
                 raw = await asyncio.to_thread(get_http, "/api/incidents")
                 last_list = raw.get("incidents", [])
                 before = next((i for i in last_list if str(i["id"]) not in previous and
-                             i.get("active") and i.get("evidence_count", 0) > 0), None)
+                             i.get("active") and i.get("state") in {"SUSPECT","DIAGNOSTIC","PROFILING"} and
+                             i.get("evidence_count", 0) > 0), None)
                 if before:
                     break
             except OSError:
                 pass
         result["incident_candidates_from_real_worker"] = [incident_meta(i) for i in last_list]
         if not before:
-            result["reason"]="No new active real incident exposed by Manager with evidence; database not stopped."
+            result["reason"]="No new active real incident with evidence in SUSPECT/DIAGNOSTIC/PROFILING; database not stopped."
             return 1
         iid = str(before["id"])
         path = "/api/incidents/" + iid
         pre = (await asyncio.to_thread(get_http, path))["incident"]
         result["before"] = incident_meta(before) | {"detail_evidence_count": len(pre.get("evidence", []))}
-        await run_command(COMPOSE + ["stop", "-t", "3", "mysql"])
+        await run_command(COMPOSE + ["stop", "-t", "0", "mysql"])
         mark("db_stopped")
         result["mysql_container_not_running"] = not await run_command(COMPOSE + ["ps", "--status", "running", "-q", "mysql"])
-        for _ in range(18):
+        result["query_errors_during_outage"] = []
+        for _ in range(22):
             await asyncio.sleep(1)
             try:
                 after_list = await asyncio.to_thread(get_http, "/api/incidents")
@@ -81,18 +84,19 @@ async def trial():
                 if not after or str(after_detail["id"]) != iid:
                     continue
                 m = (TMP / "fallback-manager.log").read_text(errors="replace")
-                read_unavailable = "diagnostic MySQL read unavailable; using memory" in m
-                write_degraded = "diagnostic persistence degraded; incident " in m
-                if not (read_unavailable or write_degraded):
+                degraded_ids = re.findall(r"diagnostic persistence degraded; incident (\d+) remains available in memory", m)
+                if not degraded_ids:
                     continue
-                result["fallback_trigger"] = "read_unavailable" if read_unavailable else "write_degraded"
+                result["incident_ids_with_write_degraded"] = sorted(set(degraded_ids))
+                result["fallback_trigger"] = "confirmed persisted-incident write degradation"
                 result["during"] = incident_meta(after) | {"detail_evidence_count": len(after_detail.get("evidence", []))}
                 result["matched_degraded_log"] = True
                 result["evaluated"] = bool(result["mysql_container_not_running"] and after_detail.get("evidence"))
                 mark("fallback_confirmed")
                 break
-            except (OSError, KeyError):
-                pass
+            except (OSError, KeyError) as exc:
+                result["query_errors_during_outage"].append(type(exc).__name__ + ":" + str(getattr(exc, "code", "")))
+        result["manager_alive_during_outage"] = manager.returncode is None
         if not result["evaluated"]:
             result["reason"] = "No matched degradation and same-ID list/detail evidence while database was stopped."
         return 0 if result["evaluated"] else 1
