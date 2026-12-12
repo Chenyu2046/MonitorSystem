@@ -100,7 +100,7 @@ create_network() {
   return 1
 }
 declare -A roots=([cpu]=CPU_SATURATION [memory]=MEMORY_PRESSURE [disk]=DISK_IO_SATURATION [network]=NETWORK_STACK_PRESSURE)
-declare -A trigger=([cpu]=cpu_percent [memory]=mem_used_percent [disk]=disk_util_percent [network]=send_rate)
+declare -A trigger=([cpu]=cpu_percent [memory]=mem_used_percent [disk]=disk_util_percent [network]=net_tx_kib_s)
 printf 'trial\tworkload_exit\treport_exit\n' > "$out/status.tsv"
 for case in normal cpu memory disk network; do
   trial="fault-$case"
