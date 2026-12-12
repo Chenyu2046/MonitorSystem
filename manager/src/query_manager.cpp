@@ -199,6 +199,22 @@ bool QueryManager::IsInitialized() {
   return initialized_;
 }
 
+bool QueryManager::CanReadDiagnostics() {
+#ifdef ENABLE_MYSQL
+  std::lock_guard<std::mutex> lock(mtx_);
+  if (!initialized_ || !conn_) return false;
+  const bool reachable = mysql_ping(conn_) == 0;
+  if (!reachable && diagnostic_read_reachable_) {
+    std::cerr << "QueryManager: diagnostic MySQL read unavailable; using memory"
+              << std::endl;
+  }
+  diagnostic_read_reachable_ = reachable;
+  return reachable;
+#else
+  return false;
+#endif
+}
+
 bool QueryManager::ValidateTimeRange(const TimeRange& range) const {
   // 所有历史查询共用这一边界检查，避免 SQL 时间条件反转。
   return range.start_time <= range.end_time;
