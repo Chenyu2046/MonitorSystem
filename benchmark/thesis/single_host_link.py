@@ -62,7 +62,7 @@ def run_iperf(a):
             meta["status"] = r.returncode
             meta["receiver_gbps"] = (j.get("end", {}).get("sum_received", {}).get("bits_per_second", 0) / 1e9)
             print("veth iperf receive", a.id, meta["receiver_gbps"], "Gb/s", flush=True)
-        if r.returncode or not meta["receiver_gbps"]:
+            if r.returncode or not meta["receiver_gbps"]:
                 raise RuntimeError(j.get("error") or r.stderr or "empty result")
         finally:
             stop(process)
