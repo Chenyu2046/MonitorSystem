@@ -39,6 +39,7 @@ bool DiagnosticPersistence::Init(const std::string& host,
   host_ = host;
   user_ = user;
   password_ = password;
+  database_ = database;
   initialized_ = ConnectLocked(true);
   return initialized_;
 #else
