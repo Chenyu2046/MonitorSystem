@@ -84,7 +84,7 @@ jobs:
           docker compose -p kernscope-recovery -f docker-compose.benchmark.yml \
             -f "$RUNNER_TEMP/recovery-compose.yml" up -d --wait --wait-timeout 120 mysql
           npm --prefix web_dashboard_example ci --ignore-scripts
-      - name: Verify incident reads across isolated MySQL loss and recovery
+      - name: Smoke startup and verify incident reads across MySQL loss and recovery
         shell: bash
         run: |
           python3 -m py_compile benchmark/thesis/hosted_fallback.py
