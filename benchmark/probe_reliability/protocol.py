@@ -10,6 +10,8 @@ import secrets
 import stat
 import subprocess
 
+from host_context import environment_context
+
 
 BPF_OBJECTS = ("tcp_diag.bpf.o", "block_io_diag.bpf.o", "sched_diag.bpf.o")
 DEVICES = ("/dev/cpu_stat_monitor", "/dev/cpu_softirq_monitor")
@@ -115,7 +117,8 @@ def environment(opts):
            "clock_ticks": os.sysconf("SC_CLK_TCK"), "page_size": os.sysconf("SC_PAGE_SIZE"),
            "python": platform.python_version(), "source_revision_declared": opts.source_revision,
            "cgroup_root_cpu_max": read_optional("/sys/fs/cgroup/cpu.max"),
-           "cgroup_root_memory_max": read_optional("/sys/fs/cgroup/memory.max"), **artifacts}
+           "cgroup_root_memory_max": read_optional("/sys/fs/cgroup/memory.max"),
+           **environment_context(), **artifacts}
     for device in DEVICES:
         try:
             if not stat.S_ISCHR(os.stat(device).st_mode) or not os.access(device, os.R_OK):
