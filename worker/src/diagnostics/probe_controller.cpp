@@ -11,6 +11,7 @@
 #include "diagnostics/probe_controller.h"
 #include "diagnostics/detail/probe_map_traversal.h"
 #include "diagnostics/detail/probe_cpu_list.h"
+#include "diagnostics/detail/probe_snapshot_math.h"
 #include "diagnostics/probe_experiment_log.h"
 
 #include <algorithm>
@@ -391,7 +392,9 @@ int ReadTcpMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
       [&](const TcpKey& key, const std::vector<TcpValue>& per_cpu) {
         std::uint64_t retransmissions = 0;
         for (const auto& value : per_cpu) {
-          retransmissions += value.retransmissions;
+          if (!detail::CheckedCounterAdd(value.retransmissions, &retransmissions)) {
+            return -EOVERFLOW;
+          }
         }
         snapshot->tcp.push_back({key.tgid, key.pid, retransmissions});
         return 0;
@@ -414,10 +417,12 @@ int ReadBlockMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
 
   BlockIoDiagnosticSample sample;
   for (const auto& value : per_cpu) {
-    sample.count += value.count;
-    sample.read_count += value.read_count;
-    sample.write_count += value.write_count;
-    sample.total_latency_ns += value.total_latency_ns;
+    if (!detail::CheckedCounterAdd(value.count, &sample.count) ||
+        !detail::CheckedCounterAdd(value.read_count, &sample.read_count) ||
+        !detail::CheckedCounterAdd(value.write_count, &sample.write_count) ||
+        !detail::CheckedCounterAdd(value.total_latency_ns, &sample.total_latency_ns)) {
+      return -EOVERFLOW;
+    }
     if (value.max_latency_ns > sample.max_latency_ns) {
       sample.max_latency_ns = value.max_latency_ns;
     }
@@ -433,8 +438,10 @@ int ReadSchedulerMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
         SchedulerDiagnosticSample sample;
         sample.pid = key;
         for (const auto& value : per_cpu) {
-          sample.switches += value.switches;
-          sample.wakeups += value.wakeups;
+          if (!detail::CheckedCounterAdd(value.switches, &sample.switches) ||
+              !detail::CheckedCounterAdd(value.wakeups, &sample.wakeups)) {
+            return -EOVERFLOW;
+          }
         }
         snapshot->scheduler.push_back(sample);
         return 0;
@@ -472,7 +479,11 @@ int ReadOnCpuMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
         sample.pid = key.pid;
         sample.user_stack_id = key.user_stack_id;
         sample.kernel_stack_id = key.kernel_stack_id;
-        for (const auto& value : per_cpu) sample.samples += value.samples;
+        for (const auto& value : per_cpu) {
+          if (!detail::CheckedCounterAdd(value.samples, &sample.samples)) {
+            return -EOVERFLOW;
+          }
+        }
         const int user_error = ReadStackTrace(
             stack_map.fd, sample.user_stack_id, &sample.user_stack);
         if (user_error) return user_error;
@@ -495,8 +506,11 @@ int ReadOffCpuMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
         sample.pid = key.pid;
         sample.kernel_stack_id = key.kernel_stack_id;
         for (const auto& value : per_cpu) {
-          sample.total_duration_ns += value.total_duration_ns;
-          sample.samples += value.samples;
+          if (!detail::CheckedCounterAdd(value.total_duration_ns,
+                                         &sample.total_duration_ns) ||
+              !detail::CheckedCounterAdd(value.samples, &sample.samples)) {
+            return -EOVERFLOW;
+          }
         }
         const int stack_error = ReadStackTrace(
             stack_map.fd, sample.kernel_stack_id, &sample.kernel_stack);

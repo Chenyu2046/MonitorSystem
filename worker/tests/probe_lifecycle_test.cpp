@@ -1,5 +1,6 @@
 #include "diagnostics/probe_controller.h"
 #include "diagnostics/detail/probe_cpu_list.h"
+#include "diagnostics/detail/probe_snapshot_math.h"
 
 #include <array>
 #include <cerrno>
@@ -8,6 +9,7 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <type_traits>
@@ -457,6 +459,36 @@ void TestLoggingFailureDoesNotBreakOwnership() {
   std::cout.exceptions(original_exceptions);
 }
 
+void TestCounterOverflowIsNotTelemetry() {
+  using monitor::diagnostics::detail::CheckedCounterAdd;
+  constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+  std::uint64_t total = 0;
+  REQUIRE(CheckedCounterAdd(max - 1, &total));
+  REQUIRE(CheckedCounterAdd(1, &total));
+  REQUIRE(total == max);
+  REQUIRE(CheckedCounterAdd(0, &total));
+  REQUIRE(!CheckedCounterAdd(1, &total));
+  REQUIRE(total == max);
+  total = 3;
+  REQUIRE(!CheckedCounterAdd(max - 2, &total));
+  REQUIRE(total == 3);
+  REQUIRE(CheckedCounterAdd(max - 3, &total));
+  REQUIRE(total == max);
+
+  // On an overflow in one requested probe, the controller must publish
+  // none of that probe's staged data while retaining other successful reads.
+  auto calls = std::make_shared<Calls>();
+  ProbeController c({}, 49, 5, DiagnosticProbeMode::kAdaptive, false, false,
+                    std::make_unique<FakeBackend>(calls));
+  REQUIRE(c.Apply(State::kDiagnostic));
+  calls->read_error[Index(ProbeKind::kBlockIo)] = -EOVERFLOW;
+  DiagnosticSnapshot snapshot;
+  REQUIRE(!c.CollectSnapshot(&snapshot));
+  REQUIRE(snapshot.block_io.empty() && snapshot.block_io_available);
+  REQUIRE(snapshot.tcp.size() == 1 && snapshot.scheduler.size() == 1);
+  REQUIRE(c.Status(ProbeKind::kBlockIo).snapshot_error == -EOVERFLOW);
+}
+
 }  // namespace
 
 int main() {
@@ -472,5 +504,6 @@ int main() {
   TestOnlineCpuList();
   TestStatusReadOnlyAndInvalidKind();
   TestLoggingFailureDoesNotBreakOwnership();
+  TestCounterOverflowIsNotTelemetry();
   std::cout << "PASS deterministic probe reconciliation and native error-path tests (no live kernel measurements)\n";
 }
