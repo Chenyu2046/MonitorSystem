@@ -8,8 +8,11 @@ production or cross-host performance guarantee.
 import argparse
 import json
 import math
+import os
 import re
 import statistics
+import sys
+import tempfile
 from pathlib import Path
 
 MODES = ("adaptive", "always-on")
@@ -581,3 +584,95 @@ def verify_and_summarize(evidence):
             "interpretation": "Adaptive minus always-on, negative means lower for this metric. "
                               "Each pair is one replicate, not each process sample. "
                               "No cross-host or production inference."}
+
+
+def markdown_summary(result):
+    """Human-readable comparison stays explicit about validity and effect direction."""
+    lines = [
+        "# KernScope probe experiment report",
+        "",
+        f"- Complete study: {result['study_complete']}",
+        f"- Accepted pairs: {len(result['accepted_pairs'])}/{result['planned_pairs']}",
+        f"- Status: `{result['comparison_status']}`",
+        "- Direction: adaptive minus always-on (negative = lower).",
+        "- CPU: process CPU percent relative to one logical core; not host-total CPU.",
+        "- RSS: process resident memory, not kernel BPF map/link memory.",
+        "- p95: nearest-rank per-arm window statistic; paired medians use independent arms.",
+        "- Probe fraction: time-weighted share of the three standard probes attached.",
+        "",
+        "## Paired results",
+        "",
+    ]
+    if not result["paired_summary"]:
+        lines.append("No independently valid matched pairs. No performance comparison can be made.")
+    else:
+        lines += ["| Phase | Metric | Median delta | Range | Negative pairs |",
+                  "|---|---|---:|---:|---:|"]
+        for phase, values in result["paired_summary"].items():
+            for metric, stats in values.items():
+                lines.append(f"| {phase} | {metric} | {stats['median']:.4f} | "
+                             f"{stats['min']:.4f} to {stats['max']:.4f} | "
+                             f"{stats['negative_pairs']} |")
+    failed = [item for item in result["pairs"] if not item["accepted"]]
+    if failed:
+        lines += ["", "## Excluded pairs", ""]
+        for item in failed:
+            for reason in item["reasons"]:
+                # Avoid interpreting log/error text as Markdown table/HTML.
+                clean = reason.replace("\n", " ").replace("\r", " ").replace("<", "&lt;")
+                lines.append(f"- Pair {item['pair']}: {clean}")
+    lines += ["", "## Limits", "",
+              "This report is descriptive for the recorded host, binaries, conditions and "
+              "independent pairs only. It does not establish a universal CPU or RSS reduction.",
+              "A quiet adaptive arm is not valid unless real attachments and successful "
+              "snapshot/RPC records are also observed under load, plus successful recovery.", ""]
+    return "\n".join(lines)
+
+
+def atomic_publish(path, contents, source):
+    path = Path(path)
+    source = Path(source)
+    require(path.resolve() != source.resolve() and
+            (not path.exists() or not path.samefile(source)),
+            "refusing to overwrite raw evidence")
+    require(path.parent.is_dir(), "output parent directory does not exist")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}.", delete=False) as target:
+            temporary = Path(target.name)
+            target.write(contents)
+            target.flush()
+            os.fsync(target.fileno())
+        temporary.replace(path)
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("evidence", type=Path, help="raw JSON produced by the live runner")
+    parser.add_argument("--output", type=Path, help="write verified JSON atomically (default stdout)")
+    parser.add_argument("--markdown", type=Path, help="write a readable summary")
+    args = parser.parse_args(argv)
+    try:
+        require(not (args.output and args.markdown and
+                     args.output.resolve() == args.markdown.resolve()),
+                "JSON and Markdown destinations must be different")
+        result = verify_and_summarize(load_evidence(args.evidence))
+        payload = json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False)+"\n"
+        if args.output:
+            atomic_publish(args.output, payload, args.evidence)
+        else:
+            print(payload, end="")
+        if args.markdown:
+            atomic_publish(args.markdown, markdown_summary(result), args.evidence)
+    except (EvidenceError, OSError) as error:
+        print(f"probe evidence error: {error}", file=sys.stderr)
+        return 1
+    return 0 if result["comparison_status"] == "valid_paired_description" else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

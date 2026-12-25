@@ -1,4 +1,7 @@
 import copy
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -324,6 +327,37 @@ class PairTests(unittest.TestCase):
         self.assertEqual(result["accepted_pairs"], [])
         self.assertEqual(result["paired_summary"], {})
         self.assertIn("no BPF access", result["pairs"][0]["reasons"][0])
+
+
+class CliTests(unittest.TestCase):
+    def test_raw_evidence_never_overwritten_and_incomplete_is_nonzero(self):
+        with tempfile.TemporaryDirectory() as temp:
+            raw = Path(temp) / "raw.json"
+            original = json.dumps(empty_study())
+            raw.write_text(original, encoding="utf-8")
+            self.assertEqual(report.main([str(raw), "--output", str(raw)]), 1)
+            self.assertEqual(raw.read_text(encoding="utf-8"), original)
+            verified = Path(temp) / "verified.json"
+            markdown = Path(temp) / "summary.md"
+            self.assertEqual(report.main([str(raw), "--output", str(verified),
+                                          "--markdown", str(markdown)]), 2)
+            expected = json.loads(verified.read_text())
+            self.assertEqual(expected["accepted_pairs"], [])
+            self.assertIn("No independently valid", markdown.read_text())
+
+    def test_cli_subprocess_malformed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            raw = Path(temp) / "raw.json"
+            raw.write_text("{malformed", encoding="utf-8")
+            result = subprocess.run([sys.executable, report.__file__, str(raw)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("probe evidence error", result.stderr)
+
+    def test_markdown_does_not_claim_general_savings(self):
+        text = report.markdown_summary(report.verify_and_summarize(paired_study()))
+        self.assertIn("not establish a universal", text)
+        self.assertIn("kernel BPF map/link memory", text)
 
 
 if __name__ == "__main__":
