@@ -156,6 +156,12 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME probe_lifecycle_test COMMAND probe_lifecycle_test)
 
+    add_executable(network_sampling_test tests/network_sampling_test.cpp)
+    target_include_directories(network_sampling_test PRIVATE
+        ${PROJECT_SOURCE_DIR}/worker/include
+    )
+    add_test(NAME network_sampling_test COMMAND network_sampling_test)
+
     add_executable(tc_filter_registry_test tests/tc_filter_registry_test.cpp)
     target_include_directories(tc_filter_registry_test PRIVATE
         ${PROJECT_SOURCE_DIR}/worker/include)
@@ -247,6 +253,7 @@ if(BUILD_TESTING)
         probe_map_traversal_test
         observability_state_regression_test
         tc_filter_registry_test
+        network_sampling_test
         bpf_counter_contract_test
         bpf_block_io_contract_test
     )
