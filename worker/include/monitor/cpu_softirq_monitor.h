@@ -16,6 +16,7 @@
 #include <unordered_map>
 
 #include "monitor/monitor_inter.h"
+#include "monitor/cpu_mmap_snapshot.h"
 #include "monitor_info.pb.h"
 
 namespace monitor {
@@ -30,6 +31,21 @@ using Rates = std::array<double, 10>;
 bool ComputeRates(const Counters& current, const Counters& previous,
                   double seconds, Rates* rates);
 
+// All per-CPU values in one accepted copy share the same userspace monotonic
+// observation time. It is not the kernel producer's publication timestamp.
+class SoftIrqSampler {
+ public:
+  using Clock = std::chrono::steady_clock;
+  CollectStatus Observe(
+      const std::vector<cpu_mmap_detail::NamedCpuRecord<softirq_stat>>& current,
+      Clock::time_point now, monitor::proto::MonitorInfo* monitor_info);
+  void Reset() { baseline_.clear(); }
+
+ private:
+  std::unordered_map<std::string, Counters> baseline_;
+  Clock::time_point observed_at_{};
+};
+
 }  // namespace cpu_softirq_detail
 
 /**
@@ -39,33 +55,19 @@ bool ComputeRates(const Counters& current, const Counters& previous,
  * 用 steady_clock 保证计算间隔不受系统墙上时钟调整影响。
  */
 class CpuSoftIrqMonitor : public MonitorInter {
-  struct SoftIrq {
-    std::string cpu_name;
-    std::uint64_t hi;
-    std::uint64_t timer;
-    std::uint64_t net_tx;
-    std::uint64_t net_rx;
-    std::uint64_t block;
-    std::uint64_t irq_poll;
-    std::uint64_t tasklet;
-    std::uint64_t sched;
-    std::uint64_t hrtimer;
-    std::uint64_t rcu;
-    std::chrono::steady_clock::time_point timepoint;
-  };
 
  public:
   CpuSoftIrqMonitor() {}
   /**
    * @brief 读取每核 SoftIRQ 累计计数并填充本轮速率。
-   * @sideeffect 更新 cpu_softirqs_；设备不可用时返回 kError。
+   * @sideeffect 更新 sampler_；设备不可用时返回 kError。
    */
   bool Init() override;
   CollectStatus UpdateOnce(monitor::proto::MonitorInfo* monitor_info) override;
-  void Stop() override {}
+  void Stop() override { sampler_.Reset(); }
 
  private:
-  std::unordered_map<std::string, struct SoftIrq> cpu_softirqs_;
+  cpu_softirq_detail::SoftIrqSampler sampler_;
 };
 
 }  // namespace monitor
