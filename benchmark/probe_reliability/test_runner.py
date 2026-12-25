@@ -3,7 +3,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
+import run_probe_ab
 from run_probe_ab import add_log_evidence, blank_arm, phase_for, write_checkpoint
 
 
@@ -32,6 +34,15 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(arm["rpc"][0]["phase"], "idle")
         self.assertEqual(arm["lifecycle"][0]["phase"], "transition")
         self.assertEqual(arm["log_parse_errors"], 1)
+
+    def test_signal_only_requests_cancellation_then_wait_loop_observes(self):
+        with patch.object(run_probe_ab, "stop_requested", False):
+            run_probe_ab.request_stop(None, None)  # Never unwinds cleanup.
+            self.assertTrue(run_probe_ab.stop_requested)
+            with self.assertRaises(run_probe_ab.InterruptedRun):
+                run_probe_ab.sleep_until(0)
+            # A second signal does not interrupt child cleanup.
+            run_probe_ab.request_stop(None, None)
 
     def test_checkpoint_atomic_replacement_and_no_raw_log(self):
         with tempfile.TemporaryDirectory() as tmp:

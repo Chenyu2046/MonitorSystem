@@ -24,12 +24,28 @@ class InterruptedRun(Exception):
     pass
 
 
+stop_requested = False
+
+
+def request_stop(_signum, _frame):
+    # Signal handlers only set the intent; never raise during child cleanup or
+    # while publishing a checkpoint. Wait loops observe this flag explicitly.
+    global stop_requested
+    stop_requested = True
+
+
+def check_stop():
+    if stop_requested:
+        raise InterruptedRun()
+
+
 def elapsed(origin, now=None):
     return ((time.monotonic_ns() if now is None else now) - origin) / 1e9
 
 
 def sleep_until(target_ns):
     while True:
+        check_stop()
         remaining = (target_ns - time.monotonic_ns()) / 1e9
         if remaining <= 0:
             return
@@ -54,6 +70,7 @@ def choose_local_port():
 def manager_ready(process, port, timeout_s=15):
     until = time.monotonic() + timeout_s
     while time.monotonic() < until:
+        check_stop()
         if process.poll() is not None:
             raise ArmFailure("manager_exited_during_startup")
         if process.ready.wait(.1):
@@ -68,6 +85,7 @@ def manager_ready(process, port, timeout_s=15):
 def worker_ready(worker, manager, mode, timeout_s=20):
     until = time.monotonic() + timeout_s
     while time.monotonic() < until:
+        check_stop()
         ensure_alive(worker, manager)
         records, errors = worker.snapshot()
         if errors:
@@ -173,6 +191,7 @@ def run_arm(opts, protocol, env, pair, mode):
     arm_origin = None
     interrupted = False
     try:
+        check_stop()
         port = choose_local_port()
         address = f"127.0.0.1:{port}"
         manager = ManagedProcess([str(opts.manager), address], env=env,
@@ -237,6 +256,9 @@ def run_arm(opts, protocol, env, pair, mode):
             add_log_evidence(arm, records, arm_origin)
         if arm_origin is not None:
             arm["arm_elapsed_s"] = elapsed(arm_origin)
+    if stop_requested and not interrupted:
+        interrupted = True
+        arm["invalid_reasons"].append("interrupted")
     arm["invalid_reasons"] = list(dict.fromkeys(arm["invalid_reasons"] + reasons(arm, protocol)))
     arm["valid"] = not arm["invalid_reasons"]
     return arm, interrupted
@@ -273,6 +295,8 @@ def run_study(opts):
     original_artifacts = {name: fingerprint[name] for name in ("worker_sha256", "manager_sha256", "bpf_sha256")}
     for pair, order in enumerate(protocol["order"], start=1):
         for mode in order:
+            if stop_requested:
+                return 130
             hashes, missing = artifact_hashes(opts)
             if missing or hashes != original_artifacts:
                 data["preflight_blockers"].append("binary_or_bpf_artifacts_changed_before_arm")
@@ -287,25 +311,19 @@ def run_study(opts):
             data["arms"].append(arm)
             write_checkpoint(opts.out, data)
             print(f"pair={pair} mode={mode} valid={int(arm['valid'])} reasons={','.join(arm['invalid_reasons'])}", flush=True)
-            if interrupted or data["preflight_blockers"]:
-                return 130 if interrupted else 2
+            if interrupted or stop_requested or data["preflight_blockers"]:
+                return 130 if interrupted or stop_requested else 2
     data["complete"] = True
     write_checkpoint(opts.out, data)
     return 0 if all(arm["valid"] for arm in data["arms"]) else 3
 
 
 def main(argv=None):
+    global stop_requested
     opts = parse_args(argv)
-    signal_seen = False
-
-    def interrupt(_signum, _frame):
-        nonlocal signal_seen
-        if not signal_seen:
-            signal_seen = True
-            raise InterruptedRun()
-
+    stop_requested = False
     for signum in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(signum, interrupt)
+        signal.signal(signum, request_stop)
     try:
         return run_study(opts)
     except InterruptedRun:
