@@ -29,6 +29,9 @@ class CsvExportTests(unittest.TestCase):
             self.assertEqual(len(rows(out/"paired-summary.csv")), 3*len(report.PAIR_METRICS))
             self.assertEqual(rows(out/"host-context.csv"), [])
             self.assertEqual(returned["units"]["rss"], "MiB")
+            table_bytes = (out/"worker-phase-metrics.csv").read_bytes()
+            self.assertTrue(table_bytes.startswith(b"\xef\xbb\xbf"))
+            self.assertNotIn(b"\r\n", table_bytes)
             with self.assertRaises(FileExistsError):
                 export_tables.export_tables(result, out)
 

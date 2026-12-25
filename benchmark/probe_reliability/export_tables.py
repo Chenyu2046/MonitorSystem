@@ -20,7 +20,10 @@ def safe_cell(value):
 
 def write_csv(path, columns, rows):
     with path.open("x", encoding="utf-8-sig", newline="") as file:
-        writer = csv.writer(file)
+        # Stable output bytes for Git, manifest hashing and Unix/Windows readers.
+        # UTF-8 BOM preserves spreadsheet character detection; LF avoids
+        # platform-specific CRLF normalization changing a verified artifact.
+        writer = csv.writer(file, lineterminator="\n")
         writer.writerow(columns)
         for row in rows:
             writer.writerow([safe_cell(row.get(column, "")) for column in columns])
