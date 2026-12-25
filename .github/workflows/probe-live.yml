@@ -26,7 +26,7 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=2 update
           sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends \
-            build-essential clang-18 cmake ninja-build pkg-config kmod iproute2 \
+            build-essential clang-18 cmake ninja-build pkg-config kmod iproute2 util-linux \
             libbpf-dev libelf-dev zlib1g-dev libgrpc++-dev libprotobuf-dev \
             protobuf-compiler protobuf-compiler-grpc
           if ! test -r "/lib/modules/$(uname -r)/build/Makefile"; then
@@ -61,7 +61,10 @@ jobs:
           sudo -n ip -n kernscope-probe-lab link set lo up
           sudo -n ip -n kernscope-probe-lab link add probe-test0 type dummy
           sudo -n ip -n kernscope-probe-lab link set probe-test0 up
-          sudo -n ip netns exec kernscope-probe-lab python3 benchmark/probe_reliability/run_probe_ab.py \
+          sudo -n nsenter --net=/var/run/netns/kernscope-probe-lab -- bash \
+            "$PWD/benchmark/probe_reliability/hosted_netns_lab.sh" \
+            "$PWD/build-live/worker/probe_reconcile_live" "$PWD/worker/src/ebpf/.output" \
+            "$PWD/benchmark/probe_reliability/run_probe_ab.py" \
             --lab --manager-memory-only --worker "$PWD/build-live/worker/worker" \
             --manager "$PWD/build-live/manager/manager" --bpf-dir "$PWD/worker/src/ebpf/.output" \
             --source-revision "$(git rev-parse HEAD)" --out "$RUNNER_TEMP/probe-live" \

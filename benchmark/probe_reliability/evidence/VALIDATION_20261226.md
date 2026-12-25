@@ -87,3 +87,25 @@ verifier/attachment claim is made from these tests. A queued workflow with
 no allocated runner is not a passing test. The historical December 12/13
 revision benchmark remains distinct; some prior fixes were explicitly
 ported with provenance, not passed off as new live measurements.
+
+## First actual hosted trial (separate from the local preflight)
+
+Run [51824387942](https://github.com/Chenyu2046/MonitorSystem/actions/runs/51824387942)
+compiled and loaded the real standard probes in the runner host, passing the
+privileged lifecycle test. The accompanying
+[normal and sanitizer workflow](https://github.com/Chenyu2046/MonitorSystem/actions/runs/51824387945)
+passed all four jobs. The subsequent isolated trial rejected all six arms:
+adaptive arms could not confirm attachments during load; always-on arms
+could not confirm attachments during warm-up. The independent report/bundle
+reproduced successfully with 0/3 valid pairs; no savings result is published.
+
+The host-versus-isolated behavior is consistent with a namespace prerequisite
+issue: [iproute2 implementation](https://github.com/iproute2/iproute2/blob/main/lib/namespace.c)
+creates a mount namespace and remounts sysfs for `ip netns exec`, while
+[libbpf](https://github.com/libbpf/libbpf/blob/v1.3.0/src/libbpf.c) uses tracefs
+event IDs for tracepoint attachment. The lab entrypoint now enters only the
+network namespace with `nsenter --net`, checks the isolated device set,
+tracepoint IDs and BTF, and runs the real attach regression in that identical
+context before beginning an A/B. Safe per-probe errno summaries are emitted
+for invalid arms. This environment correction needs a new hosted run; it does
+not change the policy or validity criteria to force successful measurements.

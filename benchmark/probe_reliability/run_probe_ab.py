@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run a bounded, isolated, same-binary adaptive vs always-on probe A/B."""
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -286,6 +287,26 @@ def write_checkpoint(out, data):
             tmp.unlink()
 
 
+def failure_code_summary(arm):
+    # Public CI log is sanitized; when a study is rejected, print only known
+    # probe names, failure categories and integer errno counts, never raw
+    # host process output or arbitrary exception text.
+    counts = Counter()
+    for row in arm.get("lifecycle", []):
+        if (row.get("probe") in STANDARD_PROBES and
+                row.get("event") in ("attach_failed", "attach_unavailable") and
+                type(row.get("error")) is int):
+            counts[(row["probe"], "attach", row["error"])] += 1
+    for row in arm.get("observations", []):
+        for probe in STANDARD_PROBES:
+            status = row.get("probe_status", {}).get(probe, {})
+            if (status.get("requested") is True and status.get("attached") is True and
+                    status.get("snapshot_ok") is False and type(status.get("snapshot_error")) is int):
+                counts[(probe, "snapshot", status["snapshot_error"])] += 1
+    return ",".join(f"{probe}:{kind}:{code}:{count}" for (probe, kind, code), count
+                    in sorted(counts.items())[:16]) or "none"
+
+
 def run_study(opts):
     opts.out.mkdir(mode=0o700, parents=False, exist_ok=False)
     protocol = protocol_for(opts)
@@ -320,7 +341,9 @@ def run_study(opts):
                 data["preflight_blockers"].append("owned_tc_cleanup_not_proven_after_arm")
             data["arms"].append(arm)
             write_checkpoint(opts.out, data)
-            print(f"pair={pair} mode={mode} valid={int(arm['valid'])} reasons={','.join(arm['invalid_reasons'])}", flush=True)
+            print(f"pair={pair} mode={mode} valid={int(arm['valid'])} "
+                  f"reasons={','.join(arm['invalid_reasons'])} "
+                  f"failure_codes={failure_code_summary(arm)}", flush=True)
             if interrupted or stop_requested or data["preflight_blockers"]:
                 return 130 if interrupted or stop_requested else 2
     data["complete"] = True

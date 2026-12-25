@@ -84,5 +84,16 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(data["arms"][0]["artifact_hashes_after"], changed)
 
 
+    def test_failure_codes_keep_only_safe_typed_probe_errno_counts(self):
+        arm = blank_arm(1, "adaptive")
+        arm["lifecycle"] = [{"probe": "TCP", "event": "attach_failed", "error": -2},
+                            {"probe": "TCP", "event": "attach_failed", "error": -2},
+                            {"probe": "private-host-name", "event": "attach_failed", "error": -1}]
+        arm["observations"] = [{"probe_status": {"SCHEDULER": {
+            "requested": True, "attached": True, "snapshot_ok": False, "snapshot_error": -5}}}]
+        self.assertEqual(run_probe_ab.failure_code_summary(arm),
+                         "SCHEDULER:snapshot:-5:1,TCP:attach:-2:2")
+
+
 if __name__ == "__main__":
     unittest.main()
