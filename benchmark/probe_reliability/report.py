@@ -228,10 +228,29 @@ def sample_rows(arm, protocol, environment, boundaries):
         elapsed = number(get(row, "elapsed_s", where), f"{where}.elapsed_s")
         duration = number(get(row, "window_s", where), f"{where}.window_s", 0.001)
         cpu = number(get(row, "cpu_percent_one_core", where), f"{where}.cpu_percent_one_core")
-        number(get(row, "rss_mib", where), f"{where}.rss_mib")
+        rss = number(get(row, "rss_mib", where), f"{where}.rss_mib")
+        ticks = integer(get(row, "cpu_delta_ticks", where), f"{where}.cpu_delta_ticks")
+        pages = integer(get(row, "rss_pages", where), f"{where}.rss_pages")
+        recorded_cpu = 100 * ticks / environment["clock_ticks"] / duration
+        recorded_rss = pages * environment["page_size"] / (1024*1024)
+        require(math.isclose(cpu, recorded_cpu, rel_tol=1e-7, abs_tol=1e-7),
+                f"{where}: CPU rate disagrees with raw process ticks")
+        require(math.isclose(rss, recorded_rss, rel_tol=1e-7, abs_tol=1e-7),
+                f"{where}: RSS disagrees with raw resident pages")
         workload_cpu = number(get(row, "workload_cpu_percent_one_core", where),
                               f"{where}.workload_cpu_percent_one_core")
-        require(workload_cpu == 0 or phase == "load", f"{where}: workload outside load phase")
+        child_windows = arr(get(row, "workload_windows", where), f"{where}.workload_windows")
+        require(len(child_windows) == (protocol["cpu_workers"] if phase == "load" else 0),
+                f"{where}: wrong count of measured workload children")
+        actual_load = 0.0
+        for child in child_windows:
+            obj(child, f"{where}.workload_window")
+            raw_ticks = integer(get(child, "cpu_delta_ticks", where), f"{where}.child_ticks")
+            child_duration = number(get(child, "window_s", where), f"{where}.child_window", 0.001)
+            require(.5*cadence <= child_duration <= 2*cadence, f"{where}: irregular child window")
+            actual_load += 100*raw_ticks/environment["clock_ticks"]/child_duration
+        require(math.isclose(workload_cpu, actual_load, rel_tol=1e-7, abs_tol=1e-7),
+                f"{where}: workload CPU disagrees with raw child ticks")
         alive = boolean(get(row, "workload_alive", where), f"{where}.workload_alive")
         require(alive == (phase == "load"), f"{where}: unexpected workload state")
         require(elapsed > last_time, f"{where}: nonmonotonic sample time")

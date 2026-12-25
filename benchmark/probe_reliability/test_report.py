@@ -87,9 +87,12 @@ def sample_arm():
             "invalid_reasons": [], "measurement_source": "procfs",
             "phase_boundaries_s": boundaries,
             "samples": [{"phase": phase, "elapsed_s": elapsed,
-                         "window_s": 1, "cpu_percent_one_core": 1.2,
+                         "window_s": 1, "cpu_percent_one_core": 1.0,
+                         "cpu_delta_ticks": 1, "rss_pages": 1024,
                          "rss_mib": 4.0, "workload_alive": phase == "load",
-                         "workload_cpu_percent_one_core": 90.0 if phase == "load" else 0.0}
+                         "workload_cpu_percent_one_core": 90.0 if phase == "load" else 0.0,
+                         "workload_windows": [{"cpu_delta_ticks": 90, "window_s": 1}]
+                            if phase == "load" else []}
                         for phase in report.MEASURED_PHASES
                         for elapsed in range(boundaries[phase][0] + 1,
                                              boundaries[phase][1] + 1)]}
@@ -305,6 +308,7 @@ class PairTests(unittest.TestCase):
         for row in data["arms"][0]["samples"]:
             if row["phase"] == "load":
                 row["workload_cpu_percent_one_core"] = 0
+                row["workload_windows"][0]["cpu_delta_ticks"] = 0
         result = report.verify_and_summarize(data)
         self.assertEqual(result["accepted_pairs"], [2])
         self.assertIn("load exposure", result["arms"][0]["reasons"][0])
@@ -314,6 +318,7 @@ class PairTests(unittest.TestCase):
         for row in data["arms"][0]["samples"]:
             if row["phase"] == "load":
                 row["workload_cpu_percent_one_core"] = 55
+                row["workload_windows"][0]["cpu_delta_ticks"] = 55
         result = report.verify_and_summarize(data)
         self.assertEqual(result["accepted_pairs"], [2])
         self.assertIn("imbalance", result["pairs"][0]["reasons"][0])
@@ -387,6 +392,27 @@ class PreflightTests(unittest.TestCase):
         data["arms"][0]["observations"][0]["state"] = []
         result = report.verify_and_summarize(data)
         self.assertFalse(result["arms"][0]["accepted"])
+
+
+class RawMeasurementTests(unittest.TestCase):
+    def test_raw_process_counters_must_reconcile(self):
+        for field, value in (("cpu_delta_ticks", 2), ("rss_pages", 2048),
+                             ("cpu_percent_one_core", 0), ("rss_mib", 3.0)):
+            with self.subTest(field=field):
+                data = paired_study()
+                data["arms"][0]["samples"][0][field] = value
+                result = report.verify_and_summarize(data)
+                self.assertFalse(result["arms"][0]["accepted"])
+                self.assertIn("disagrees", result["arms"][0]["reasons"][0])
+
+    def test_raw_child_ticks_must_reconcile(self):
+        data = paired_study()
+        arm = data["arms"][0]
+        row = next(row for row in arm["samples"] if row["phase"] == "load")
+        row["workload_windows"][0]["cpu_delta_ticks"] = 1
+        result = report.verify_and_summarize(data)
+        self.assertFalse(result["arms"][0]["accepted"])
+        self.assertIn("raw child ticks", result["arms"][0]["reasons"][0])
 
 
 if __name__ == "__main__":
