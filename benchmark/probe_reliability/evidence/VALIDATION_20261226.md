@@ -1,8 +1,8 @@
 # Local probe reliability acceptance, 2026-12-26 (UTC+8)
 
 The source tested before adding this evidence record was local revision
-`14deffa4f45b7375274555b6c132bf743f105774`, source tree
-`4208ac34d4e6b4424187d0779771ab5d16a729dc`. The authenticated GitHub connector
+`4be47b2cfee4dfc4c4c52afe33a0b9368b1bd071`, source tree
+`7100bb83b2478e9f3b10a90c6b14fc2a4d3f0ee9`. The authenticated GitHub connector
 may reconstruct commits with a different SHA; the tested source-tree
 fingerprint is the content identity. This validation supplements, but does
 not reuse as new results, the historical `bench/probe-incremental` trial.
@@ -14,7 +14,7 @@ not reuse as new results, the historical `bench/probe-incremental` trial.
 | Original baseline main Debug, eBPF/MySQL OFF | 12/12 CTest PASS | main `b5c7368f` |
 | Integrated Debug, eBPF/MySQL OFF | 20/20 CTest PASS | Real Worker/Manager build, assertion-enabled |
 | Integrated Release, eBPF ON, MySQL OFF | 20/20 CTest PASS | Real Worker/Manager build and libbpf 1.5-linked tests |
-| Integrated Python experiment and report tests | 71 tests PASS | Process accounting and controlled negative cases; not live eBPF measurements |
+| Integrated Python experiment and report tests | 73 tests PASS | Process accounting and controlled negative cases; not live eBPF measurements |
 | Six BPF C sources | 6/6 actual 64-bit eBPF ELF compiled | Clang 19, strict warnings; no privileged attach |
 | Privileged regression executable | Built successfully | Not executed locally |
 | Runtime lifecycle ASan+UBSan | PASS | Standalone test; LeakSanitizer disabled because sandbox restricts it |
@@ -65,3 +65,13 @@ All commits represent implementation, tests, or documentation changes. Some
 small fixes are explicitly ported from the December historical branch; their
 provenance is retained in commit messages rather than described as newly
 discovered measurements.
+
+Independent final review identified two additional acceptance gaps: sparse
+Worker sampling could understate reported cost despite high procfs coverage, and
+a failed netlink reply could leave an unknown TC filter identity. Both were
+fixed before this final rerun. Observation and successful same-phase RPC
+coverage now gate each phase (70% minimum, paired workload count difference
+bounded), and every incomplete post-attach identity conservatively records
+uncertain cleanup. The final Release build and both CTest configurations pass
+20/20; the actual preflight remains correctly blocked by the two absent kernel
+devices. Debug has no eBPF compilation unit for the TC native implementation.

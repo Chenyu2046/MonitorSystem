@@ -18,10 +18,10 @@
     "clock_ticks": 100,
     "page_size": 4096,
     "python": "3.13.5",
-    "source_revision_declared": "14deffa4f45b7375274555b6c132bf743f105774",
+    "source_revision_declared": "4be47b2cfee4dfc4c4c52afe33a0b9368b1bd071",
     "cgroup_root_cpu_max": null,
     "cgroup_root_memory_max": null,
-    "worker_sha256": "fd6d27b126c2accb1131833d743e185d6f0674c5f537a9b42ee21a4a8233069d",
+    "worker_sha256": "1665bbeed18e48018bba92a29ff630b3282739e74f1f8fe96d0e5184607cbd6b",
     "manager_sha256": "a2c5765c1f86cf9263931f3aa77dc3af3142722fbea91dea5ce07d2b1049bd72",
     "bpf_sha256": {
       "tcp_diag.bpf.o": "0ae60d85f17dd10139bfe7c5da4b8df34eac2e303568b7ad12ab84a8cd1df856",

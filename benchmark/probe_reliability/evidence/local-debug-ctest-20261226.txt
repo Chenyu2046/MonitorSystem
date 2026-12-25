@@ -16,7 +16,7 @@ Test project (local isolated build)
       Start  8: cpu_stat_monitor_test
  8/20 Test  #8: cpu_stat_monitor_test .................   Passed    0.00 sec
       Start  9: observability_overhead_test
- 9/20 Test  #9: observability_overhead_test ...........   Passed    0.30 sec
+ 9/20 Test  #9: observability_overhead_test ...........   Passed    0.33 sec
       Start 10: collector_contract_test
 10/20 Test #10: collector_contract_test ...............   Passed    0.01 sec
       Start 11: perf_log_test
@@ -26,15 +26,15 @@ Test project (local isolated build)
       Start 13: perf_log_trace_gate
 13/20 Test #13: perf_log_trace_gate ...................   Passed    0.00 sec
       Start 14: probe_experiment_cli_test
-14/20 Test #14: probe_experiment_cli_test .............   Passed    0.34 sec
+14/20 Test #14: probe_experiment_cli_test .............   Passed    0.53 sec
       Start 15: probe_experiment_python_tests
-15/20 Test #15: probe_experiment_python_tests .........   Passed    2.17 sec
+15/20 Test #15: probe_experiment_python_tests .........   Passed    2.21 sec
       Start 16: manager_diagnostics_test
 16/20 Test #16: manager_diagnostics_test ..............   Passed    0.01 sec
       Start 17: manager_mysql_error_snapshot_test
 17/20 Test #17: manager_mysql_error_snapshot_test .....   Passed    0.00 sec
       Start 18: manager_concurrency_test
-18/20 Test #18: manager_concurrency_test ..............   Passed    0.68 sec
+18/20 Test #18: manager_concurrency_test ..............   Passed    0.76 sec
       Start 19: manager_cpu_overview_test
 19/20 Test #19: manager_cpu_overview_test .............   Passed    0.20 sec
       Start 20: manager_health_score_test
@@ -42,4 +42,4 @@ Test project (local isolated build)
 
 100% tests passed, 0 tests failed out of 20
 
-Total Test time (real) =   3.78 sec
+Total Test time (real) =   4.13 sec
