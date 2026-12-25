@@ -68,11 +68,11 @@ jobs:
             diagnostics_test probe_lifecycle_test probe_map_traversal_test \
             observability_state_regression_test tc_filter_registry_test \
             bpf_counter_contract_test bpf_block_io_contract_test \
-            cpu_stat_monitor_test collector_contract_test manager_diagnostics_test
+            cpu_stat_monitor_test cpu_softirq_monitor_test collector_contract_test manager_diagnostics_test
       - name: Run targeted tests with sanitizer errors fatal
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
           ctest --test-dir build-sanitized --output-on-failure --no-tests=error \
-            -R '^(diagnostics_test|probe_lifecycle_test|probe_map_traversal_test|observability_state_regression_test|tc_filter_registry_test|bpf_counter_contract_test|bpf_block_io_contract_test|cpu_stat_monitor_test|collector_contract_test|manager_diagnostics_test)$'
+            -R '^(diagnostics_test|probe_lifecycle_test|probe_map_traversal_test|observability_state_regression_test|tc_filter_registry_test|bpf_counter_contract_test|bpf_block_io_contract_test|cpu_stat_monitor_test|cpu_softirq_monitor_test|collector_contract_test|manager_diagnostics_test)$'

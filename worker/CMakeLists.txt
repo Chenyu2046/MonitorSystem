@@ -193,6 +193,16 @@ if(BUILD_TESTING)
     target_link_libraries(cpu_stat_monitor_test PRIVATE monitor_proto)
     add_test(NAME cpu_stat_monitor_test COMMAND cpu_stat_monitor_test)
 
+    add_executable(cpu_softirq_monitor_test
+        tests/cpu_softirq_monitor_test.cpp
+        src/monitor/cpu_softirq_monitor.cpp
+    )
+    target_include_directories(cpu_softirq_monitor_test PRIVATE
+        ${PROJECT_SOURCE_DIR}/worker/include
+    )
+    target_link_libraries(cpu_softirq_monitor_test PRIVATE monitor_proto)
+    add_test(NAME cpu_softirq_monitor_test COMMAND cpu_softirq_monitor_test)
+
     add_executable(observability_overhead_test
         tests/observability_overhead_test.cpp
         src/rpc/monitor_send_queue.cpp
@@ -229,6 +239,7 @@ if(BUILD_TESTING)
     monitor_keep_test_assertions(
         diagnostics_test
         cpu_stat_monitor_test
+        cpu_softirq_monitor_test
         observability_overhead_test
         collector_contract_test
         perf_log_test
