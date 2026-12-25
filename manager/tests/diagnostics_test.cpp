@@ -532,6 +532,73 @@ void TestZeroValuedProbeMetricsRemainEvidence() {
                    monitor::diagnostics::RootCauseType::kNetworkStackPressure));
 }
 
+void TestProfileEvidenceRequiresPositiveSamplesAndMeaningfulFrames() {
+  using monitor::diagnostics::EvidenceType;
+  monitor::diagnostics::EvidenceBuilder builder;
+  const auto timestamp = std::chrono::system_clock::time_point{};
+  for (int failure = 0; failure < 4; ++failure) {
+    auto info = MakeProbePayload();
+    auto* oncpu = info.mutable_diagnostic()->mutable_oncpu_profiles(0);
+    auto* offcpu = info.mutable_diagnostic()->mutable_offcpu_profiles(0);
+    switch (failure) {
+      case 0:
+        oncpu->set_samples(0);
+        offcpu->set_samples(0);
+        break;
+      case 1:
+        offcpu->set_total_offcpu_ns(0);
+        break;
+      case 2:
+        oncpu->clear_user_stack();
+        offcpu->clear_kernel_stack();
+        oncpu->add_user_stack();   // empty default protobuf frame
+        offcpu->add_kernel_stack();
+        break;
+      case 3:
+        oncpu->clear_user_stack();
+        offcpu->clear_kernel_stack();
+        oncpu->add_user_stack()->set_address(0x1234);
+        offcpu->add_kernel_stack()->set_address(0x5678);
+        break;
+    }
+    const auto evidence = builder.Build(info, timestamp);
+    assert(HasEvidence(evidence, EvidenceType::kOnCpuStack) ==
+           (failure == 1 || failure == 3));
+    assert(HasEvidence(evidence, EvidenceType::kOffCpuStack) == (failure == 3));
+    assert(!HasEvidence(evidence, EvidenceType::kLockWaitStack));
+  }
+}
+
+void TestMixedProfilesAggregateOnlyValidEntries() {
+  using monitor::diagnostics::EvidenceType;
+  auto info = MakeProbePayload();
+  auto* diagnostic = info.mutable_diagnostic();
+  // Keep the valid legacy symbol-only entries; empty or zero-sample entries
+  // must not inflate either the profile totals or lock-wait contribution.
+  auto* empty_oncpu = diagnostic->add_oncpu_profiles();
+  empty_oncpu->set_samples(200);
+  empty_oncpu->add_kernel_stack();
+  auto* zero_offcpu = diagnostic->add_offcpu_profiles();
+  zero_offcpu->set_total_offcpu_ns(5000);
+  zero_offcpu->add_kernel_stack()->set_symbol("futex_wait");
+  auto* empty_offcpu = diagnostic->add_offcpu_profiles();
+  empty_offcpu->set_samples(10);
+  empty_offcpu->set_total_offcpu_ns(6000);
+  empty_offcpu->add_kernel_stack();
+  monitor::diagnostics::EvidenceBuilder builder;
+  const auto evidence = builder.Build(info, std::chrono::system_clock::now());
+  assert(HasEvidence(evidence, EvidenceType::kOnCpuStack));
+  assert(HasEvidence(evidence, EvidenceType::kOffCpuStack));
+  assert(HasEvidence(evidence, EvidenceType::kLockWaitStack));
+  for (const auto& item : evidence) {
+    if (item.type == EvidenceType::kOnCpuStack) assert(item.value == 10);
+    if (item.type == EvidenceType::kOffCpuStack ||
+        item.type == EvidenceType::kLockWaitStack) {
+      assert(item.value == 1000);
+    }
+  }
+}
+
 /** @brief 验证单个 incident 持久化失败会保持 degraded 状态。 */
 void TestPersistenceFailureRemainsDegradedAfterOtherSuccess() {
   monitor::DiagnosticPersistenceState state;
@@ -614,6 +681,8 @@ int main() {
   TestFailedTcpProbeCannotCompleteNetworkRule();
   TestMalformedDiagnosticSignalIsNotEvidence();
   TestZeroValuedProbeMetricsRemainEvidence();
+  TestProfileEvidenceRequiresPositiveSamplesAndMeaningfulFrames();
+  TestMixedProfilesAggregateOnlyValidEntries();
   TestPersistenceFailureRemainsDegradedAfterOtherSuccess();
   TestMemoryOnlyPersistenceDoesNotAccumulatePendingIncidents();
   TestMysqlTimeoutParsing();

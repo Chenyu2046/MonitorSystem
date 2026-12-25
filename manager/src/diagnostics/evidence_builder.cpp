@@ -47,6 +47,28 @@ void Add(std::vector<Evidence>* evidence, EvidenceType type,
       type, source, resolved_target, value, unit, severity, timestamp, detail});
 }
 
+bool MeaningfulFrame(const monitor::proto::StackFrame& frame) {
+  // An empty repeated message is not a real stack frame. Older Workers may
+  // supply symbols without raw addresses; unresolved nonzero addresses are valid.
+  return frame.address() != 0 || !frame.symbol().empty();
+}
+
+template <typename Frames>
+bool HasMeaningfulFrames(const Frames& frames) {
+  return std::any_of(frames.begin(), frames.end(), MeaningfulFrame);
+}
+
+bool ValidOnCpuProfile(const monitor::proto::ProfileEntry& profile) {
+  return profile.samples() > 0 &&
+         (HasMeaningfulFrames(profile.user_stack()) ||
+          HasMeaningfulFrames(profile.kernel_stack()));
+}
+
+bool ValidOffCpuProfile(const monitor::proto::ProfileEntry& profile) {
+  return profile.samples() > 0 && profile.total_offcpu_ns() > 0 &&
+         HasMeaningfulFrames(profile.kernel_stack());
+}
+
 /**
  * @brief 把 top profile 的 PID/TID、样本和前几层 stack 压缩为 detail。
  *
@@ -62,20 +84,19 @@ std::string StackSummary(const monitor::proto::ProfileEntry& profile,
                                         const auto& frames) {
     detail << " " << label << "=[";
     constexpr int kMaxSummaryFrames = 5;
-    for (int index = 0;
-         index < std::min(frames.size(), kMaxSummaryFrames); ++index) {
-      if (index != 0) {
-        detail << ",";
+    int written = 0;
+    for (const auto& frame : frames) {
+      if (!MeaningfulFrame(frame)) continue;
+      if (written == kMaxSummaryFrames) {
+        detail << ",...";
+        break;
       }
-      const auto& frame = frames.Get(index);
+      if (written++ != 0) detail << ",";
       if (frame.symbol().empty()) {
         detail << "0x" << std::hex << frame.address() << std::dec;
       } else {
         detail << frame.symbol();
       }
-    }
-    if (frames.size() > kMaxSummaryFrames) {
-      detail << ",...";
     }
     detail << "]";
   };
@@ -378,8 +399,7 @@ std::vector<Evidence> EvidenceBuilder::Build(
       std::string detail = "top On-CPU profile entries";
       bool has_stack = false;
       for (const auto& profile : diagnostic.oncpu_profiles()) {
-        if (profile.user_stack_size() == 0 &&
-            profile.kernel_stack_size() == 0) {
+        if (!ValidOnCpuProfile(profile)) {
           continue;
         }
         samples += profile.samples();
@@ -400,7 +420,7 @@ std::vector<Evidence> EvidenceBuilder::Build(
       double lock_duration_ns = 0.0;
       bool has_stack = false;
       for (const auto& profile : diagnostic.offcpu_profiles()) {
-        if (profile.kernel_stack_size() == 0) {
+        if (!ValidOffCpuProfile(profile)) {
           continue;
         }
         duration_ns += profile.total_offcpu_ns();
