@@ -110,9 +110,11 @@ struct LibbpfTcOps {
       record->priority = opts.priority;
       record->program_id = opts.prog_id;
     }
-    if (!record->HasIdentity() && (err == 0 || err == -ENOENT)) {
-      // An incomplete echo does not give us a safe tuple to detach; treat
-      // the arm as unresolved rather than risk deleting a foreign filter.
+    if (!record->HasIdentity()) {
+      // A netlink request may have reached the kernel even when receiving
+      // or parsing its reply failed. No usable echo means we cannot prove
+      // the exact filter identity, so never claim a fully clean comparison
+      // after that failure. Do not query/delete an unowned tuple.
       LogTcCleanup(1, "uncertain");
       return err != 0 ? err : -EIO;
     }
