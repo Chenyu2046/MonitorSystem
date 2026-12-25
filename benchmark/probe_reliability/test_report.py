@@ -1,5 +1,6 @@
 import copy
 import json
+import random
 import subprocess
 import sys
 import tempfile
@@ -16,12 +17,14 @@ def empty_study():
         "evidence_kind": "live_worker_probe_ab",
         "measurement_source": "procfs",
         "complete": False,
-        "protocol": {"pairs": 2, "seed": 12,
+        "protocol": {"pairs": 2, "seed": 1,
                      "phase_seconds": {"warmup": 5, "idle": 10,
                                        "load": 10, "recovery": 20},
-                     "sample_interval_s": 1, "cpu_workers": 1,
-                     "order": [["adaptive", "always-on"],
-                               ["always-on", "adaptive"]]},
+                     "sample_interval_s": 1, "cpu_workers": 1, "load_cpus": [0],
+                     "cooldown_sec": 10, "minimum_load_cpu_percent_per_worker": 50,
+                     "maximum_paired_load_cpu_difference_per_worker": 20,
+                     "order": [list(random.Random(1).sample(report.MODES, 2)),
+                               list(reversed(random.Random(1).sample(report.MODES, 2)))]},
         "environment": {"kernel": "fixture-kernel", "arch": "fixture-arch",
                         "logical_cpus": 4, "affinity_cpus": 2,
                         "clock_ticks": 100, "page_size": 4096,
@@ -91,7 +94,8 @@ def sample_arm():
                          "cpu_delta_ticks": 1, "rss_pages": 1024,
                          "rss_mib": 4.0, "workload_alive": phase == "load",
                          "workload_cpu_percent_one_core": 90.0 if phase == "load" else 0.0,
-                         "workload_windows": [{"cpu_delta_ticks": 90, "window_s": 1}]
+                         "workload_windows": [{"cpu_delta_ticks": 90, "window_s": 1,
+                                              "cpu": 0, "elapsed_s": elapsed}]
                             if phase == "load" else []}
                         for phase in report.MEASURED_PHASES
                         for elapsed in range(boundaries[phase][0] + 1,
@@ -154,7 +158,11 @@ def observed_arm(mode="adaptive"):
     fixture["startup"] = {"probe_mode": mode, "ebpf_compiled": True,
                           "stack_profiling_enabled": False,
                           "normal_interval_ms": 1000, "suspect_interval_ms": 1000,
-                          "diagnostic_interval_ms": 1000}
+                          "diagnostic_interval_ms": 1000,
+                          "profiling_duration_sec": 15, "profiling_sample_hz": 49,
+                          "cooldown_sec": 10}
+    fixture.update(manager_ready=True, startup_records=1, log_parse_errors=0,
+                   workload_exit_codes=[0])
     fixture["observations"] = []
     fixture["rpc"] = []
     sequence = 0
@@ -172,14 +180,14 @@ def observed_arm(mode="adaptive"):
                                    "sample_sequence": sequence, "success": True})
     if mode == "always-on":
         fixture["lifecycle"] = [
-            {"probe": probe, "event": event, "error": 0,
+            {"probe": probe, "event": event, "error": 0, "mode": mode,
              "phase": phase, "elapsed_s": elapsed}
             for event, phase, elapsed in [("attached", "warmup", .01),
                                            ("detached", "shutdown", 45.1)]
             for probe in sorted(report.PROBES)]
     else:
         fixture["lifecycle"] = [
-            {"probe": probe, "event": event, "error": 0,
+            {"probe": probe, "event": event, "error": 0, "mode": mode,
              "phase": phase, "elapsed_s": elapsed}
             for event, phase, elapsed in [("attached", "load", 15.01),
                                            ("detached", "recovery", 25.01)]
@@ -413,6 +421,32 @@ class RawMeasurementTests(unittest.TestCase):
         result = report.verify_and_summarize(data)
         self.assertFalse(result["arms"][0]["accepted"])
         self.assertIn("raw child ticks", result["arms"][0]["reasons"][0])
+
+
+class ExperimentControlTests(unittest.TestCase):
+    def test_reject_changed_seed_order_and_configured_controls(self):
+        for field, value in (("seed", 12), ("cooldown_sec", 11), ("load_cpus", [0, 0]),
+                             ("minimum_load_cpu_percent_per_worker", 0)):
+            data = paired_study()
+            data["protocol"][field] = value
+            with self.subTest(field=field), self.assertRaises(report.EvidenceError):
+                report.verify_and_summarize(data)
+
+    def test_reject_changed_startup_timing(self):
+        data = paired_study()
+        data["arms"][0]["startup"]["cooldown_sec"] += 5
+        result = report.verify_and_summarize(data)
+        self.assertIn("timing differs", result["arms"][0]["reasons"][0])
+
+    def test_reject_child_assignment_or_wrong_phase_rpc(self):
+        data = paired_study()
+        row = next(row for row in data["arms"][0]["samples"] if row["phase"] == "load")
+        row["workload_windows"][0]["cpu"] = 99
+        self.assertFalse(report.verify_and_summarize(data)["arms"][0]["accepted"])
+        data = paired_study()
+        row = next(row for row in data["arms"][0]["rpc"] if row["phase"] == "load")
+        row.update(sample_sequence=99999)
+        self.assertFalse(report.verify_and_summarize(data)["arms"][0]["accepted"])
 
 
 if __name__ == "__main__":

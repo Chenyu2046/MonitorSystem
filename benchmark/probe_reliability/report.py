@@ -9,6 +9,7 @@ import argparse
 import json
 import math
 import os
+import random
 import re
 import statistics
 import sys
@@ -96,20 +97,37 @@ def validate_protocol(protocol):
     where = "protocol"
     obj(protocol, where)
     pairs = integer(get(protocol, "pairs", where), "protocol.pairs", 1)
-    integer(get(protocol, "seed", where), "protocol.seed")
+    seed = integer(get(protocol, "seed", where), "protocol.seed")
+    require(2 <= pairs <= 6 and seed <= 2**31-1, "protocol outside bounded trial configuration")
     durations = obj(get(protocol, "phase_seconds", where), "protocol.phase_seconds")
     require(set(durations) == set(PHASES), "protocol.phase_seconds: phase set")
     for phase in PHASES:
         number(durations[phase], f"protocol.phase_seconds.{phase}", 1)
     cadence = number(get(protocol, "sample_interval_s", where),
                      "protocol.sample_interval_s", 0.05)
+    require(cadence == 1, "unexpected registered sampling cadence")
     require(cadence < min(durations.values()), "sampling cadence exceeds phase duration")
-    integer(get(protocol, "cpu_workers", where), "protocol.cpu_workers", 1)
+    ranges = {"warmup": (5, 45), "idle": (5, 120), "load": (8, 120), "recovery": (15, 120)}
+    for phase, (low, high) in ranges.items():
+        require(type(durations[phase]) is int and low <= durations[phase] <= high,
+                f"{phase}: duration outside registered bounds")
+    require(2*pairs*(sum(durations.values())+70) <= 2400, "study exceeds safety duration bound")
+    workers = integer(get(protocol, "cpu_workers", where), "protocol.cpu_workers", 1)
+    cpus = arr(get(protocol, "load_cpus", where), f"{where}.load_cpus")
+    require(workers <= 4 and len(cpus) == workers and
+            all(type(cpu) is int and cpu >= 0 for cpu in cpus) and len(set(cpus)) == len(cpus),
+            "invalid dedicated load CPU assignment")
+    for key, expected in (("cooldown_sec", 10), ("minimum_load_cpu_percent_per_worker", 50),
+                          ("maximum_paired_load_cpu_difference_per_worker", 20)):
+        require(type(get(protocol, key, where)) is int and protocol[key] == expected,
+                f"{where}.{key}: changed registered control")
     order = arr(get(protocol, "order", where), "protocol.order")
     require(len(order) == pairs, "protocol.order: pair count differs")
+    first = random.Random(seed).choice(MODES)
+    second = MODES[1] if first == MODES[0] else MODES[0]
     for index, pair in enumerate(order, 1):
-        require(pair == list(MODES) or pair == list(reversed(MODES)),
-                f"protocol.order[{index}]: expected one arm of each mode")
+        expected_order = [first, second] if index % 2 else [second, first]
+        require(pair == expected_order, f"protocol.order[{index}]: seed/order disagreement")
     return protocol
 
 
@@ -239,6 +257,7 @@ def sample_rows(arm, protocol, environment, boundaries):
                 f"{where}: RSS disagrees with raw resident pages")
         workload_cpu = number(get(row, "workload_cpu_percent_one_core", where),
                               f"{where}.workload_cpu_percent_one_core")
+        start, end = boundaries[phase]
         child_windows = arr(get(row, "workload_windows", where), f"{where}.workload_windows")
         require(len(child_windows) == (protocol["cpu_workers"] if phase == "load" else 0),
                 f"{where}: wrong count of measured workload children")
@@ -248,7 +267,14 @@ def sample_rows(arm, protocol, environment, boundaries):
             raw_ticks = integer(get(child, "cpu_delta_ticks", where), f"{where}.child_ticks")
             child_duration = number(get(child, "window_s", where), f"{where}.child_window", 0.001)
             require(.5*cadence <= child_duration <= 2*cadence, f"{where}: irregular child window")
+            child_cpu = integer(get(child, "cpu", where), f"{where}.child_cpu")
+            child_end = number(get(child, "elapsed_s", where), f"{where}.child_elapsed_s")
+            require(child_cpu in protocol["load_cpus"] and
+                    start-.002 <= child_end-child_duration <= child_end <= end+.002,
+                    f"{where}: child CPU/window outside registered exposure")
             actual_load += 100*raw_ticks/environment["clock_ticks"]/child_duration
+        require(not child_windows or {child["cpu"] for child in child_windows} == set(protocol["load_cpus"]),
+                f"{where}: duplicated or missing measured CPU")
         require(math.isclose(workload_cpu, actual_load, rel_tol=1e-7, abs_tol=1e-7),
                 f"{where}: workload CPU disagrees with raw child ticks")
         alive = boolean(get(row, "workload_alive", where), f"{where}.workload_alive")
@@ -305,7 +331,10 @@ def validate_startup(arm):
                  for key in ("normal_interval_ms", "suspect_interval_ms",
                              "diagnostic_interval_ms")]
     # Probe mode must be the isolated variable, not changes in sample frequency.
-    require(len(set(intervals)) == 1, "state-dependent Worker sampling cadence")
+    require(intervals == [1000]*3, "Worker sampling cadence differs from registered control")
+    other = [integer(get(startup, key, "startup"), f"startup.{key}", 1)
+             for key in ("profiling_duration_sec", "profiling_sample_hz", "cooldown_sec")]
+    require(other == [15, 49, 10], "Worker timing differs from registered control")
     return tuple(intervals)
 
 
@@ -366,7 +395,8 @@ def validate_rpc(arm, boundaries, observations=None):
     records = arr(get(arm, "rpc", "arm"), "rpc")
     latest, sequences = -1.0, set()
     observed_sequences = None if observations is None else {
-        row["sample_sequence"] for row in observations}
+        row["sample_sequence"]: row for row in observations}
+    phase_joins = {phase: 0 for phase in MEASURED_PHASES}
     for phase in MEASURED_PHASES:
         require(sum(isinstance(row, dict) and row.get("phase") == phase
                     and row.get("success") is True for row in records) >= 2,
@@ -385,10 +415,18 @@ def validate_rpc(arm, boundaries, observations=None):
             require(sequence not in sequences, f"{where}: duplicate successful sequence")
             require(observed_sequences is None or sequence in observed_sequences,
                     f"{where}: RPC success without matching Worker observation")
+            if observed_sequences is not None:
+                matching = observed_sequences[sequence]
+                require(elapsed >= matching["elapsed_s"], f"{where}: RPC precedes sample")
+                if phase in MEASURED_PHASES and matching["phase"] == phase:
+                    phase_joins[phase] += 1
             sequences.add(sequence)
         elif phase in MEASURED_PHASES:
             raise EvidenceError(f"{where}: terminal RPC failure in a measured phase")
         validate_phase_time(phase, elapsed, boundaries, where)
+    if observed_sequences is not None:
+        for phase, count in phase_joins.items():
+            require(count >= 2, f"{phase}: insufficient same-phase acknowledged observations")
     return len(sequences)
 
 
@@ -417,6 +455,7 @@ def validate_lifecycle(arm, boundaries):
     for index, row in enumerate(events):
         where = f"lifecycle[{index}]"
         obj(row, where)
+        require(get(row, "mode", where) == arm["mode"], f"{where}: lifecycle mode mismatch")
         probe = string(get(row, "probe", where), f"{where}.probe")
         require(probe in PROBES, f"{where}: unknown/stack probe in standard comparison")
         elapsed = number(get(row, "elapsed_s", where), f"{where}.elapsed_s")
@@ -522,6 +561,11 @@ def evaluate_arm(arm, evidence):
         env = evidence["environment"]
         require(set(BPF_OBJECTS) <= set(env["bpf_sha256"]),
                 "standard BPF object fingerprints missing")
+        require(arm.get("startup_records") == 1 and arm.get("manager_ready") is True
+                and type(arm.get("log_parse_errors")) is int and arm["log_parse_errors"] == 0,
+                "missing readiness, duplicate startup, or malformed Worker records")
+        require(arm.get("workload_exit_codes") == [0]*evidence["protocol"]["cpu_workers"],
+                "workload children did not exit cleanly")
         startup = validate_startup(arm)
         boundaries = phase_boundaries(arm, evidence["protocol"])
         samples = sample_rows(arm, evidence["protocol"], env, boundaries)
