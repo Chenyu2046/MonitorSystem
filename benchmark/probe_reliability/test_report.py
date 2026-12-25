@@ -360,5 +360,34 @@ class CliTests(unittest.TestCase):
         self.assertIn("kernel BPF map/link memory", text)
 
 
+class PreflightTests(unittest.TestCase):
+    def test_preflight_preserves_real_blockers_and_missing_objects(self):
+        data = empty_study()
+        data["preflight_only"] = True
+        data["preflight_blockers"] = ["missing_or_unreadable_kernel_device:cpu_stat_monitor",
+                                      "missing_bpf_object:tcp_diag.bpf.o"]
+        data["environment"]["worker_sha256"] = None
+        data["environment"]["bpf_sha256"] = {"tcp_diag.bpf.o": None}
+        result = report.verify_and_summarize(data)
+        self.assertEqual(result["accepted_pairs"], [])
+        self.assertEqual(result["preflight_blockers"], data["preflight_blockers"])
+        self.assertIn("missing_bpf_object", report.markdown_summary(result))
+
+    def test_blocked_evidence_cannot_promote_arms(self):
+        data = paired_study()
+        data["preflight_blockers"] = ["binary_or_bpf_artifacts_changed_during_arm"]
+        with self.assertRaises(report.EvidenceError):
+            report.verify_and_summarize(data)
+        data["complete"] = False
+        result = report.verify_and_summarize(data)
+        self.assertEqual(result["accepted_pairs"], [])
+
+    def test_malformed_sample_status_fails_closed(self):
+        data = paired_study()
+        data["arms"][0]["observations"][0]["state"] = []
+        result = report.verify_and_summarize(data)
+        self.assertFalse(result["arms"][0]["accepted"])
+
+
 if __name__ == "__main__":
     unittest.main()

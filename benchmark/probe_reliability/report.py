@@ -119,7 +119,7 @@ def digest(value, where):
     return value
 
 
-def validate_environment(environment):
+def validate_environment(environment, allow_missing=False):
     where = "environment"
     obj(environment, where)
     for key in ("kernel", "arch"):
@@ -129,10 +129,13 @@ def validate_environment(environment):
     require(environment["affinity_cpus"] <= environment["logical_cpus"],
             "CPU affinity exceeds logical CPU count")
     for key in ("worker_sha256", "manager_sha256"):
-        digest(get(environment, key, where), f"{where}.{key}")
+        value = get(environment, key, where)
+        if not (allow_missing and value is None):
+            digest(value, f"{where}.{key}")
     hashes = obj(get(environment, "bpf_sha256", where), f"{where}.bpf_sha256")
     for name, value in hashes.items():
-        digest(value, f"{where}.bpf_sha256.{name}")
+        if not (allow_missing and value is None):
+            digest(value, f"{where}.bpf_sha256.{name}")
     return environment
 
 
@@ -145,9 +148,16 @@ def validate_header(evidence):
             "report accepts only the live Worker probe A/B schema")
     require(evidence.get("measurement_source") == "procfs", "not procfs evidence")
     validate_protocol(get(evidence, "protocol", where))
-    validate_environment(get(evidence, "environment", where))
-    boolean(get(evidence, "complete", where), f"{where}.complete")
-    arr(get(evidence, "arms", where), f"{where}.arms")
+    complete = boolean(get(evidence, "complete", where), f"{where}.complete")
+    arms = arr(get(evidence, "arms", where), f"{where}.arms")
+    preflight = boolean(evidence.get("preflight_only", False), f"{where}.preflight_only")
+    blockers = arr(evidence.get("preflight_blockers", []), f"{where}.preflight_blockers")
+    for reason in blockers:
+        string(reason, f"{where}.preflight_blockers")
+    require(not preflight or (not complete and not arms), "preflight cannot contain live arms")
+    require(not blockers or not complete, "study marked complete despite preflight blockers")
+    validate_environment(get(evidence, "environment", where),
+                         allow_missing=not arms and (preflight or bool(blockers)))
     require(evidence["protocol"]["cpu_workers"] <= evidence["environment"]["affinity_cpus"],
             "workload workers exceed available affinity CPUs")
     return evidence
@@ -213,7 +223,7 @@ def sample_rows(arm, protocol, environment, boundaries):
     for index, row in enumerate(rows):
         where = f"samples[{index}]"
         obj(row, where)
-        phase = get(row, "phase", where)
+        phase = string(get(row, "phase", where), f"{where}.phase")
         require(phase in by_phase, f"{where}: unmeasured phase")
         elapsed = number(get(row, "elapsed_s", where), f"{where}.elapsed_s")
         duration = number(get(row, "window_s", where), f"{where}.window_s", 0.001)
@@ -287,7 +297,7 @@ def validate_observations(arm, boundaries):
     for index, observation in enumerate(observations):
         where = f"observations[{index}]"
         obj(observation, where)
-        phase = get(observation, "phase", where)
+        phase = string(get(observation, "phase", where), f"{where}.phase")
         require(phase in PHASES or phase in ("transition", "shutdown"), f"{where}: invalid phase")
         elapsed = number(get(observation, "elapsed_s", where), f"{where}.elapsed_s")
         sequence = integer(get(observation, "sample_sequence", where),
@@ -295,7 +305,7 @@ def validate_observations(arm, boundaries):
         require(elapsed > previous_time and sequence > previous_sequence,
                 f"{where}: nonmonotonic sample timestamp or sequence")
         previous_time, previous_sequence = elapsed, sequence
-        state = get(observation, "state", where)
+        state = string(get(observation, "state", where), f"{where}.state")
         require(state in STATES, f"{where}: unknown state")
         requested, attached, failed, snapshot = [
             probe_set(get(observation, key, where), f"{where}.{key}")
@@ -347,7 +357,7 @@ def validate_rpc(arm, boundaries, observations=None):
         obj(row, where)
         elapsed = number(get(row, "elapsed_s", where), f"{where}.elapsed_s")
         sequence = integer(get(row, "sample_sequence", where), f"{where}.sample_sequence")
-        phase = get(row, "phase", where)
+        phase = string(get(row, "phase", where), f"{where}.phase")
         require(phase in PHASES or phase in ("transition", "shutdown"), f"{where}: invalid phase")
         success = boolean(get(row, "success", where), f"{where}.success")
         require(elapsed >= latest, f"{where}: nonmonotonic RPC observation time")
@@ -388,10 +398,10 @@ def validate_lifecycle(arm, boundaries):
     for index, row in enumerate(events):
         where = f"lifecycle[{index}]"
         obj(row, where)
-        probe = get(row, "probe", where)
+        probe = string(get(row, "probe", where), f"{where}.probe")
         require(probe in PROBES, f"{where}: unknown/stack probe in standard comparison")
         elapsed = number(get(row, "elapsed_s", where), f"{where}.elapsed_s")
-        phase = get(row, "phase", where)
+        phase = string(get(row, "phase", where), f"{where}.phase")
         require(phase in PHASES or phase in ("transition", "shutdown"),
                 f"{where}: unknown phase")
         validate_phase_time(phase, elapsed, boundaries, where)
@@ -487,7 +497,8 @@ def evaluate_arm(arm, evidence):
         return result
     try:
         require(arm.get("measurement_source") == "procfs", "arm lacks procfs evidence")
-        require(arm.get("worker_exit_code") == 0 and arm.get("manager_exit_code") == 0,
+        require(type(arm.get("worker_exit_code")) is int and arm["worker_exit_code"] == 0
+                and type(arm.get("manager_exit_code")) is int and arm["manager_exit_code"] == 0,
                 "Worker/Manager did not shut down cleanly")
         env = evidence["environment"]
         require(set(BPF_OBJECTS) <= set(env["bpf_sha256"]),
@@ -567,12 +578,19 @@ def verify_and_summarize(evidence):
     validate_header(evidence)
     validate_arm_order(evidence)
     evaluated = [evaluate_arm(arm, evidence) for arm in evidence["arms"]]
+    blockers = evidence.get("preflight_blockers", [])
+    if blockers:
+        for item in evaluated:
+            item["accepted"] = False
+            item["reasons"].append("artifact/preflight integrity failed during study")
     pairs = paired_results(evidence, evaluated)
     accepted = [item["pair"] for item in pairs if item["accepted"]]
     # Small paired runs can characterize this laboratory host, not prove a
     # universal savings claim. Keep raw differences and excluded pairs.
     return {"schema_version": 1, "source_kind": evidence["evidence_kind"],
             "study_complete": evidence["complete"],
+            "preflight_only": evidence.get("preflight_only", False),
+            "preflight_blockers": blockers,
             "planned_pairs": evidence["protocol"]["pairs"],
             "accepted_pairs": accepted,
             "comparison_status": ("valid_paired_description" if evidence["complete"] and
@@ -613,6 +631,10 @@ def markdown_summary(result):
                 lines.append(f"| {phase} | {metric} | {stats['median']:.4f} | "
                              f"{stats['min']:.4f} to {stats['max']:.4f} | "
                              f"{stats['negative_pairs']} |")
+    if result["preflight_blockers"]:
+        lines += ["", "## Preflight blockers", ""]
+        lines += ["- " + item.replace("\n", " ").replace("<", "&lt;")
+                  for item in result["preflight_blockers"]]
     failed = [item for item in result["pairs"] if not item["accepted"]]
     if failed:
         lines += ["", "## Excluded pairs", ""]
