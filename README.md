@@ -396,7 +396,9 @@ docker compose -f docker-compose.benchmark.yml up --build
 | MONITOR_MYSQL_PASSWORD | MySQL 密码 |
 | MONITOR_MYSQL_DATABASE | MySQL 数据库名 |
 | MONITOR_VERBOSE_METRICS | Manager/Worker 的详细指标日志开关 |
-| KERNSCOPE_DIAGNOSTIC_LOG | 诊断日志开关 |
+| KERNSCOPE_DIAGNOSTIC_LOG | 诊断日志开关（1 时输出探针配置、样本和 RPC 结果） |
+| KERNSCOPE_PROBE_MODE | 默认 adaptive；实验对照 always-on（需要 ENABLE_EBPF=ON） |
+| KERNSCOPE_BENCH_DISABLE_STACK_PROFILING | 1 时在对照中关闭 stack profiling（默认 0） |
 | KERNSCOPE_EBPF_OBJECT_DIR | eBPF 对象文件目录覆盖 |
 | MONITOR_PERF_LOG / MONITOR_PERF_TRACE | 性能日志与 trace 开关 |
 | KERNSCOPE_MANAGER_SHARDS | Manager 主机分片数量 |
@@ -416,6 +418,7 @@ docker compose -f docker-compose.benchmark.yml up --build
 
 - [交互式总体架构入口](docs/ai/monitor-system.index.html)
 - [端到端核心链路说明](docs/ai/core-flow-trace.md)
+- [按需诊断 Probe 对照实验接口与测量边界](docs/chains/按需诊断探针实验.md)
 - [MySQL 数据层说明](docs/ai/mysql-data-layer.md)
 - [仓库上手与代码证据](docs/ai/repo-onboarding.md)
 - [项目定位与产品说明](PRODUCT.md)
