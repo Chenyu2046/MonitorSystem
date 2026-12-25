@@ -40,7 +40,7 @@ bool ObservabilityStateMachine::Update(const AnomalyResult& result,
     case ObservabilityState::kSuspect:
       // SUSPECT 先检查连续恢复；未恢复时再累计更严重的诊断样本，保证
       // 轻微异常不会直接跳过中间状态。
-      if (RecoveryConfirmed(result)) {
+      if (RecordRecoverySample(result)) {
         // A recovery sample cannot also belong to a consecutive diagnostic
         // streak, even when it is not enough to exit SUSPECT.
         diagnostic_samples_ = 0;
@@ -61,7 +61,7 @@ bool ObservabilityStateMachine::Update(const AnomalyResult& result,
     case ObservabilityState::kDiagnostic:
       // DIAGNOSTIC 已开启基础诊断 Probe；只有持续达到 profiling 阈值，
       // 才升级为有明确时长上限的 PROFILING。
-      if (RecoveryConfirmed(result)) {
+      if (RecordRecoverySample(result)) {
         if (recovery_samples_ >= config_.anomaly_exit_count) {
           Enter(ObservabilityState::kCooldown, now);
         }
@@ -74,12 +74,13 @@ bool ObservabilityStateMachine::Update(const AnomalyResult& result,
       break;
 
     case ObservabilityState::kProfiling: {
-      // PROFILING 到时或异常恢复后进入 COOLDOWN，防止 profiling 无限运行
-      // 或刚结束就被同一异常重复启动。
+      // PROFILING 到时或首次低分样本即停止重型栈采样。这里有意不等待
+      // 连续恢复确认；只有回到 NORMAL 才要求连续低分和冷却时间，避免
+      // 把暂时低分当作整个异常事件已恢复。
       const auto max_duration = std::chrono::seconds(std::min(
           config_.profiling_duration_sec, config_.profiling_max_duration_sec));
       if (now - profiling_started_ >= max_duration ||
-          RecoveryConfirmed(result)) {
+          RecordRecoverySample(result)) {
         Enter(ObservabilityState::kCooldown, now);
       }
       break;
@@ -89,7 +90,7 @@ bool ObservabilityStateMachine::Update(const AnomalyResult& result,
       // COOLDOWN 保留较快采样但抑制重型探针。持续异常必须在冷却窗口
       // 之后重新累计，避免把旧 episode 的样本直接延续到下一次诊断。
       const auto cooldown = std::chrono::seconds(config_.cooldown_sec);
-      if (RecoveryConfirmed(result)) {
+      if (RecordRecoverySample(result)) {
         // Recovery interrupts any escalation streak accumulated since the
         // cooldown deadline, not just the streak before that deadline.
         diagnostic_samples_ = 0;
@@ -162,9 +163,9 @@ void ObservabilityStateMachine::Enter(ObservabilityState state,
   }
 }
 
-bool ObservabilityStateMachine::RecoveryConfirmed(const AnomalyResult& result) {
-  // 恢复也要求连续样本，避免一次低分采样把仍在抖动的异常状态提前
-  // 关闭；分数回升则重新从零累计。
+bool ObservabilityStateMachine::RecordRecoverySample(const AnomalyResult& result) {
+  // 记录本轮是否为低分样本，而非判断已经满足连续恢复阈值。调用方
+  // 负责决定何时使用 recovery_samples_；分数回升则从零累计。
   if (result.overall_score <= config_.recovery_score) {
     ++recovery_samples_;
     return true;

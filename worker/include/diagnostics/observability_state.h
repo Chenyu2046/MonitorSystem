@@ -8,7 +8,8 @@
  * 状态机消费一轮异常评分，使用连续异常/恢复样本和时间窗口抑制瞬时
  * 尖峰；冷却时间结束后，若分数高于恢复阈值但低于诊断阈值，则退回
  * SUSPECT 降低探针成本，仍需连续恢复样本才能返回 NORMAL。只管理策略
- * 状态，不直接启动线程或操作 eBPF。
+ * 状态，不直接启动线程或操作 eBPF。栈采样成本较高，故 PROFILING
+ * 遇到首次低分样本即停止栈采样并进入 COOLDOWN，不视为完全恢复。
  */
 
 #include <chrono>
@@ -53,7 +54,8 @@ class ObservabilityStateMachine {
 
  private:
   void Enter(ObservabilityState state, Clock::time_point now);
-  bool RecoveryConfirmed(const AnomalyResult& result);
+  /** @brief 记录当前低分样本并返回是否低分，不代表连续恢复已确认。 */
+  bool RecordRecoverySample(const AnomalyResult& result);
 
   ObservabilityConfig config_;
   ObservabilityState state_ = ObservabilityState::kNormal;

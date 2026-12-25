@@ -114,11 +114,60 @@ void TestCooldownDemotesIntermediateAnomaly() {
   machine.Update(Score(config.recovery_score), start + 12s);
   CheckState(machine, State::kNormal, "recovery after demotion");
 }
+void TestProfilingStopsPromptlyWithoutSkippingRecoveryHysteresis() {
+  ObservabilityConfig config;
+  config.cooldown_sec = 3;
+  const auto high = Score(1.0, true);
+  const auto low = Score(config.recovery_score);
+  Machine machine(config);
+  const Machine::Clock::time_point start{};
+
+  for (int sec = 0; sec <= 4; ++sec) {
+    machine.Update(high, start + std::chrono::seconds(sec));
+  }
+  CheckState(machine, State::kProfiling, "profiling entered");
+  // Drop the stack-sampling cost on the first recovery sample.
+  machine.Update(low, start + 5s);
+  CheckState(machine, State::kCooldown, "early profiling termination");
+
+  // Before cooldown expiry, even an uninterrupted low streak cannot
+  // declare NORMAL. A high sample resets the recovery streak.
+  machine.Update(low, start + 6s);
+  machine.Update(low, start + 7s);
+  CheckState(machine, State::kCooldown, "cooldown dwell still in effect");
+  machine.Update(high, start + 8s);
+  machine.Update(low, start + 9s);
+  machine.Update(low, start + 10s);
+  CheckState(machine, State::kCooldown, "recovery streak still incomplete");
+  machine.Update(low, start + 11s);
+  CheckState(machine, State::kNormal,
+             "cooldown expired and fresh recovery streak complete");
+}
+
+void TestProfilingHardDeadlineIgnoresPersistentHighScore() {
+  ObservabilityConfig config;
+  config.profiling_duration_sec = 3;
+  config.profiling_max_duration_sec = 5;
+  Machine machine(config);
+  const Machine::Clock::time_point start{};
+  const auto high = Score(1.0, true);
+  for (int sec = 0; sec <= 4; ++sec) {
+    machine.Update(high, start + std::chrono::seconds(sec));
+  }
+  CheckState(machine, State::kProfiling, "profiling entered");
+  machine.Update(high, start + 6999ms);
+  CheckState(machine, State::kProfiling, "profiling not yet expired");
+  machine.Update(high, start + 7s);
+  CheckState(machine, State::kCooldown,
+             "profiling expires at configured deadline");
+}
 }  // namespace
 
 int main() {
   TestRecoveryInterruptsSuspectEscalation();
   TestRecoveryInterruptsCooldownEscalation();
   TestCooldownDemotesIntermediateAnomaly();
+  TestProfilingStopsPromptlyWithoutSkippingRecoveryHysteresis();
+  TestProfilingHardDeadlineIgnoresPersistentHighScore();
   std::cout << "observability state regression cases passed\n";
 }
