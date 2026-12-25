@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <sstream>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -738,7 +739,7 @@ bool ProbeController::CollectSnapshot(DiagnosticSnapshot* snapshot) {
 
   bool success = true;
   for (const auto kind : kProbeKinds) {
-    auto& status = Status(kind);
+    auto& status = MutableStatus(kind);
     if (!status.attached) {
       status.snapshot_ok = !status.requested;
       status.snapshot_error = status.snapshot_ok ? 0 : status.last_error;
@@ -781,7 +782,7 @@ const ProbeController::ProbeStatus& ProbeController::Status(
   return statuses_[Index(kind)];
 }
 
-ProbeController::ProbeStatus& ProbeController::Status(ProbeKind kind) {
+ProbeController::ProbeStatus& ProbeController::MutableStatus(ProbeKind kind) {
   return statuses_[Index(kind)];
 }
 
@@ -798,7 +799,7 @@ std::size_t ProbeController::Index(ProbeKind kind) {
     case ProbeKind::kOffCpuProfile:
       return 4;
   }
-  return 0;
+  throw std::out_of_range("invalid probe kind");
 }
 
 std::set<ProbeKind> ProbeController::DesiredFor(ObservabilityState state,
@@ -836,7 +837,7 @@ std::set<ProbeKind> ProbeController::DesiredFor(ObservabilityState state,
 }
 
 void ProbeController::Release(ProbeKind kind) {
-  auto& status = Status(kind);
+  auto& status = MutableStatus(kind);
   if (status.attached) {
     backend_->Detach(kind);
     LogLifecycle(kind, "detached");

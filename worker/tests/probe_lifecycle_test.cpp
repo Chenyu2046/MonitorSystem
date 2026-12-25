@@ -9,6 +9,8 @@
 #include <iostream>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
+#include <type_traits>
 #include <string>
 
 using namespace monitor::diagnostics;
@@ -405,6 +407,22 @@ void TestOnlineCpuList() {
   REQUIRE(ParseOnlineCpuList("0", 1, nullptr) == -EINVAL);
 }
 
+void TestStatusReadOnlyAndInvalidKind() {
+  static_assert(std::is_same<decltype(std::declval<ProbeController&>().Status(
+                                  ProbeKind::kTcp)),
+                             const ProbeController::ProbeStatus&>::value,
+                "external code must not alter native attachment ownership");
+  ProbeController c;
+  bool rejected = false;
+  try {
+    (void)c.Status(static_cast<ProbeKind>(-1));
+  } catch (const std::out_of_range&) {
+    rejected = true;
+  }
+  REQUIRE(rejected);
+  REQUIRE(!c.Status(ProbeKind::kTcp).requested);
+}
+
 }  // namespace
 
 int main() {
@@ -418,5 +436,6 @@ int main() {
   TestRetryRecoveryWithoutPolicyChange();
   TestNativeMissingObjects();
   TestOnlineCpuList();
+  TestStatusReadOnlyAndInvalidKind();
   std::cout << "PASS deterministic probe reconciliation and native error-path tests (no live kernel measurements)\n";
 }

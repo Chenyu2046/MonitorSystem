@@ -98,8 +98,11 @@ class ProbeController {
   /**
    * @brief 单个 Probe 的请求、能力、attach 和退避重试状态。
    *
-   * requested 是策略层意图，available/attached 是运行时结果，不能把
-   * requested 直接解释成 eBPF 已成功工作。
+   * requested is policy intent; available/attached represent successful
+   * link attachment, not whether any events occurred. snapshot_ok describes
+   * the last collection (true for not requested, or a successful requested
+   * read); snapshot_error contains its failure reason. Before first read
+   * after attach, snapshot_ok is false and snapshot_error is zero (pending).
    */
   struct ProbeStatus {
     bool requested = false;
@@ -113,11 +116,12 @@ class ProbeController {
     std::uint32_t retry_count = 0;
   };
 
+  // External readers cannot mutate resource ownership flags.
   const ProbeStatus& Status(ProbeKind kind) const;
-  ProbeStatus& Status(ProbeKind kind);
 
  private:
   static std::size_t Index(ProbeKind kind);
+  ProbeStatus& MutableStatus(ProbeKind kind);
   static std::set<ProbeKind> DesiredFor(ObservabilityState state,
                                         ProfileType profile_type,
                                         bool profile_active,
