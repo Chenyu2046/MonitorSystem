@@ -247,7 +247,7 @@ if(BUILD_TESTING)
         add_test(NAME probe_experiment_python_tests
             COMMAND ${MONITOR_PYTHON3_EXECUTABLE} -m unittest discover
                 -s ${PROJECT_SOURCE_DIR}/benchmark/probe_reliability
-                -p 'test_*.py')
+                -p "test_*.py" -v)
         set_tests_properties(probe_experiment_cli_test probe_experiment_python_tests
             PROPERTIES ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1" TIMEOUT 30)
     endif()
