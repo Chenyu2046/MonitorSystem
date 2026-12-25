@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /**
  * @file offcpu_profile.bpf.c
- * @brief sched_switch 驱动的 Off-CPU 阻塞时长聚合程序。
+ * @brief sched_switch 驱动的 Off-CPU 非运行时长聚合程序。
  *
  * switch_out 记录被换出线程的时间戳和内核栈，switch_in 用当前时间减去
  * 起始时间并按 PID/stack 聚合。offcpu_start 是临时状态，aggregate 是
- * 用户态读取的总时长/样本数；这些样本描述等待/未运行时间，不是 CPU
- * 使用率。
+ * 用户态读取的总时长/样本数；非运行区间包括睡眠阻塞、抢占与就绪队列
+ * 等待，不能直接解释为 I/O 阻塞时间、锁持有时间或 CPU 使用率。
  */
 
 #include "vmlinux.h"

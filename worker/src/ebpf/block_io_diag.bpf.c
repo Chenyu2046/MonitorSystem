@@ -3,9 +3,11 @@
  * @file block_io_diag.bpf.c
  * @brief block_rq_issue/complete 事件之间的块 I/O 延迟聚合程序。
  *
- * issue 阶段按 request 指针保存时间戳、PID 和读写类型，complete 阶段
- * 计算纳秒延迟并写入 per-CPU stats。用户态把各 CPU value 汇总成总次数、
- * 平均延迟和最大延迟；这是诊断证据，不是普通 /proc/diskstats 概览。
+ * issue 阶段按 request 指针保存时间戳、PID 和操作类型，仅最终 complete
+ * 计算纳秒延迟并写入 per-CPU stats。重新 issue 会刷新起始时间，因此度量
+ * 是最后一次 issue 到终结的时延，不是排队时间或全链路时延。用户态把
+ * CPU value 汇总成总次数、平均和最大延迟；普通读写为总次数的两个子集。
+ * 这是诊断证据，不是普通 /proc/diskstats 概览。
  */
 
 #include "vmlinux.h"

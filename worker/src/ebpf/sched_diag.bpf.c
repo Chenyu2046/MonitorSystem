@@ -5,7 +5,8 @@
  *
  * sched_switch 同时记录 prev/next 任务，sched_wakeup 和 sched_wakeup_new
  * 记录被唤醒任务。LRU_PERCPU_HASH 限制 map 大小并降低热点竞争；用户态
- * 归并每个 CPU value 后只保留 top N 诊断样本。
+ * 归并每个 CPU value 后只保留 top N 诊断样本。每次调度切换同时记录
+ * prev/next，因此不能把各 PID 的 switches 求和解释成主机切换总次数。
  */
 
 #include "vmlinux.h"
@@ -26,7 +27,7 @@ struct {
 } sched_stats_map SEC(".maps");
 
 static __always_inline void count_switch(__u32 pid) {
-    /* 无效 PID 不进入 map，避免内核线程/占位值污染诊断样本。 */
+    /* 忽略非正 PID（包括 idle 占位）；有效内核线程仍是调度任务。 */
     if ((__s32)pid <= 0) {
         return;
     }

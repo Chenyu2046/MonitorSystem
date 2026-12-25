@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /**
  * @file tcp_diag.bpf.c
- * @brief tcp_retransmit_skb tracepoint 下按 TGID/PID 聚合 TCP 重传次数。
+ * @brief 按 hook 执行上下文的 TGID/PID 聚合 tcp_retransmit_skb 事件次数。
  *
- * 该 Probe 只记录发生重传的任务级累计 evidence，用户态按 per-CPU value
- * 汇总后写入 DiagnosticSnapshot；它不负责网络吞吐，也不改变 TCP 行为。
+ * TCP 超时路径也会触发该 hook，当前执行者可能是软中断/内核线程，不一定
+ * 是 socket 的拥有者。这里统计 tracepoint 次数，而非精确的 TCP 报文段数。
+ * 用户态按 per-CPU value 汇总；不负责网络吞吐，也不改变 TCP 行为。
  */
 
 #include "vmlinux.h"
@@ -12,7 +13,7 @@
 #include "percpu_sample.h"
 
 struct tcp_diag_key {
-    /* TGID/PID 让 Manager 能把重传证据关联到进程/线程。 */
+    /* TGID/PID 来自当前执行上下文，不表示 socket 所属进程。 */
     __u32 tgid;
     __u32 pid;
 };

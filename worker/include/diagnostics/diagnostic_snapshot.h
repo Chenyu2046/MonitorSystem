@@ -17,14 +17,20 @@ namespace monitor::diagnostics {
 
 constexpr std::size_t kMaxProfileStackDepth = 64;
 
-/** @brief 按 TGID/PID 聚合的 TCP 重传证据。 */
+/**
+ * @brief 按 tcp_retransmit_skb hook 执行上下文的 TGID/PID 聚合事件数。
+ * TCP 超时/软中断上下文不一定是 socket 拥有者，不表示进程级精确重传率。
+ */
 struct TcpDiagnosticSample {
   std::uint32_t tgid = 0;
   std::uint32_t pid = 0;
   std::uint64_t retransmissions = 0;
 };
 
-/** @brief 主机块 I/O 请求数、读写分类和纳秒延迟聚合。 */
+/**
+ * @brief 主机已终结块请求计数与最后一次 issue 到 complete 的时延。
+ * read_count/write_count 只包括普通读/写操作，两者之和可能小于 count。
+ */
 struct BlockIoDiagnosticSample {
   std::uint64_t count = 0;
   std::uint64_t read_count = 0;
@@ -33,7 +39,10 @@ struct BlockIoDiagnosticSample {
   std::uint64_t max_latency_ns = 0;
 };
 
-/** @brief 按 PID 聚合的调度切换和唤醒证据。 */
+/**
+ * @brief 按 PID 聚合的调度切换和唤醒证据。
+ * 一次 sched_switch 同时关联 prev 与 next，不宜求和作为主机切换总次数。
+ */
 struct SchedulerDiagnosticSample {
   std::uint32_t pid = 0;
   std::uint64_t switches = 0;
@@ -55,7 +64,7 @@ struct OnCpuProfileSample {
   std::vector<std::uint64_t> kernel_stack;
 };
 
-/** @brief Off-CPU 调度等待时长、次数和内核 stack 地址。 */
+/** @brief Off-CPU 非运行时长（含就绪等待）、次数和换出时内核 stack。 */
 struct OffCpuProfileSample {
   std::uint32_t pid = 0;
   std::int32_t kernel_stack_id = -1;
