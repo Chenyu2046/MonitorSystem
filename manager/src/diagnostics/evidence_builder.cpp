@@ -130,6 +130,19 @@ bool IsFiniteNonnegative(double value) {
   return std::isfinite(value) && value >= 0.0;
 }
 
+// DiagnosticSignal is proto3 and its numeric defaults (zero) can be valid.
+// Validate the metric's own unit and value rather than treating every field
+// as meaningful. In particular, do not feed NaN/Inf into severity or JSON.
+bool ValidProbeSignal(const monitor::proto::DiagnosticSignal& signal,
+                      std::string_view expected_unit) {
+  return std::string_view(signal.unit()) == expected_unit &&
+         IsFiniteNonnegative(signal.value()) &&
+         IsFiniteNonnegative(signal.anomaly_score()) &&
+         signal.anomaly_score() <= 1.0 &&
+         (expected_unit != "count" ||
+          std::trunc(signal.value()) == signal.value());
+}
+
 EvidenceType HealthEvidenceType(health::MetricId metric) {
   switch (metric) {
     case health::MetricId::kCpuAverage:
@@ -317,22 +330,26 @@ std::vector<Evidence> EvidenceBuilder::Build(
     const bool oncpu_ok = AllowsProbeEvidence(diagnostic, "ONCPU");
     const bool offcpu_ok = AllowsProbeEvidence(diagnostic, "OFFCPU");
     for (const auto& signal : diagnostic.signals()) {
-      if (signal.metric() == "tcp_retransmissions" && tcp_ok) {
+      if (signal.metric() == "tcp_retransmissions" && tcp_ok &&
+          ValidProbeSignal(signal, "count")) {
         Add(&evidence, EvidenceType::kTcpRetrans, "DiagnosticSnapshot",
             signal.value(), signal.unit(), signal.anomaly_score(), timestamp,
             "TCP retransmission aggregate", signal.target());
-      } else if (signal.metric() == "block_io_avg_latency_ms" && block_ok) {
+      } else if (signal.metric() == "block_io_avg_latency_ms" && block_ok &&
+                 ValidProbeSignal(signal, "ms")) {
         Add(&evidence, EvidenceType::kBpfBlockLatency,
             "DiagnosticSnapshot.block_io", signal.value(), signal.unit(),
             std::max(signal.anomaly_score(),
                      Severity(signal.value(), 10.0, 40.0)),
             timestamp, "eBPF block I/O latency", signal.target());
-      } else if (signal.metric() == "scheduler_switches" && scheduler_ok) {
+      } else if (signal.metric() == "scheduler_switches" && scheduler_ok &&
+                 ValidProbeSignal(signal, "count")) {
         Add(&evidence, EvidenceType::kSchedulerSwitches,
             "DiagnosticSnapshot.scheduler", signal.value(), signal.unit(),
             signal.anomaly_score(), timestamp, "scheduler context switches",
             signal.target());
-      } else if (signal.metric() == "scheduler_wakeups" && scheduler_ok) {
+      } else if (signal.metric() == "scheduler_wakeups" && scheduler_ok &&
+                 ValidProbeSignal(signal, "count")) {
         Add(&evidence, EvidenceType::kSchedulerWakeups,
             "DiagnosticSnapshot.scheduler", signal.value(), signal.unit(),
             signal.anomaly_score(), timestamp, "scheduler wakeups",

@@ -9,6 +9,8 @@
 #include <cassert>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <string>
 
 #include "diagnostics/evidence_builder.h"
@@ -461,6 +463,75 @@ void TestFailedTcpProbeCannotCompleteNetworkRule() {
                    monitor::diagnostics::RootCauseType::kNetworkStackPressure));
 }
 
+void TestMalformedDiagnosticSignalIsNotEvidence() {
+  using monitor::diagnostics::EvidenceType;
+  const std::array<EvidenceType, 4> types{
+      EvidenceType::kTcpRetrans, EvidenceType::kBpfBlockLatency,
+      EvidenceType::kSchedulerSwitches, EvidenceType::kSchedulerWakeups};
+  monitor::diagnostics::EvidenceBuilder builder;
+  const auto timestamp = std::chrono::system_clock::time_point{};
+
+  // A corrupt metric must not affect otherwise valid companion evidence.
+  for (int index = 0; index < static_cast<int>(types.size()); ++index) {
+    for (const double value : {-1.0, std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity(),
+                               -std::numeric_limits<double>::infinity()}) {
+      auto info = MakeProbePayload();
+      info.mutable_diagnostic()->mutable_signals(index)->set_value(value);
+      const auto evidence = builder.Build(info, timestamp);
+      for (std::size_t other = 0; other < types.size(); ++other) {
+        assert(HasEvidence(evidence, types[other]) ==
+               (other != static_cast<std::size_t>(index)));
+      }
+    }
+    for (const double score : {-0.1, 1.1, std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity()}) {
+      auto info = MakeProbePayload();
+      info.mutable_diagnostic()->mutable_signals(index)->set_anomaly_score(score);
+      assert(!HasEvidence(builder.Build(info, timestamp), types[index]));
+    }
+    for (const auto* unit : {"", "unknown", "events/s", "s"}) {
+      auto info = MakeProbePayload();
+      info.mutable_diagnostic()->mutable_signals(index)->set_unit(unit);
+      assert(!HasEvidence(builder.Build(info, timestamp), types[index]));
+    }
+
+    auto wrong_unit = MakeProbePayload();
+    wrong_unit.mutable_diagnostic()->mutable_signals(index)->set_unit(
+        index == 1 ? "count" : "ms");
+    assert(!HasEvidence(builder.Build(wrong_unit, timestamp), types[index]));
+
+    auto fractional = MakeProbePayload();
+    fractional.mutable_diagnostic()->mutable_signals(index)->set_value(1.5);
+    assert(HasEvidence(builder.Build(fractional, timestamp), types[index]) ==
+           (index == 1));  // latency is fractional; counters are not.
+  }
+}
+
+void TestZeroValuedProbeMetricsRemainEvidence() {
+  using monitor::diagnostics::EvidenceType;
+  auto info = MakeProbePayload();
+  for (auto& signal : *info.mutable_diagnostic()->mutable_signals()) {
+    signal.set_value(0.0);
+    signal.set_anomaly_score(0.0);
+  }
+  monitor::diagnostics::EvidenceBuilder builder;
+  monitor::diagnostics::RootCauseEngine engine;
+  const auto evidence = builder.Build(info, std::chrono::system_clock::now());
+  for (const auto type : {EvidenceType::kTcpRetrans, EvidenceType::kBpfBlockLatency,
+                           EvidenceType::kSchedulerSwitches,
+                           EvidenceType::kSchedulerWakeups}) {
+    assert(HasEvidence(evidence, type));
+    for (const auto& item : evidence) {
+      if (item.type == type) {
+        assert(item.value == 0.0 && std::isfinite(item.severity));
+      }
+    }
+  }
+  assert(!HasCause(engine.Evaluate(evidence),
+                   monitor::diagnostics::RootCauseType::kNetworkStackPressure));
+}
+
 /** @brief 验证单个 incident 持久化失败会保持 degraded 状态。 */
 void TestPersistenceFailureRemainsDegradedAfterOtherSuccess() {
   monitor::DiagnosticPersistenceState state;
@@ -541,6 +612,8 @@ int main() {
   TestProbeStatusGatesOnlyMatchingEvidence();
   TestContradictoryDuplicateProbeStatusFailsClosed();
   TestFailedTcpProbeCannotCompleteNetworkRule();
+  TestMalformedDiagnosticSignalIsNotEvidence();
+  TestZeroValuedProbeMetricsRemainEvidence();
   TestPersistenceFailureRemainsDegradedAfterOtherSuccess();
   TestMemoryOnlyPersistenceDoesNotAccumulatePendingIncidents();
   TestMysqlTimeoutParsing();
