@@ -61,3 +61,26 @@ The Python tests here are mechanics and synthetic negative controls for parser, 
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
   -s benchmark/probe_reliability -p 'test_*.py' -v
 ```
+
+## Independent verification
+
+The runner's `valid` flag is necessary, not sufficient. Recompute the raw
+process ticks/RSS pages, registered load CPU exposure, phase windows, sample-RPC
+joins, and lifecycle timeline with the separate verifier:
+
+```sh
+python3 benchmark/probe_reliability/report.py /tmp/kernscope-probe-study/result.json \
+  --output /tmp/kernscope-probe-study/verified.json \
+  --markdown /tmp/kernscope-probe-study/summary.md
+```
+
+Exit `0` means a complete study with at least three independently accepted
+paired repetitions; conclusions are still descriptive. Exit `2` means a
+syntactically valid but insufficient/blocked study (including preflight-only).
+Exit `1` means malformed evidence or an output error. Invalid arms remain in
+the report with reasons; raw evidence is never overwritten. The report shows
+per-phase adaptive-minus-always-on deltas, paired median and range, effective
+probe attachment fraction, and the observed load CPU exposure. It independently
+reconciles process counter units and checks that the measured CPU children match
+the preregistered CPU assignment. The Markdown and JSON report never transform
+a preflight failure or missing diagnostic capability into a savings estimate.
