@@ -23,6 +23,29 @@ struct NetTrafficCounters {
 };
 static_assert(sizeof(NetTrafficCounters) == 32, "network counter map ABI");
 
+// Aggregate per-CPU map slots without wrapping an unsigned sum into a
+// plausible low rate. Publish only if every field is representable.
+inline bool AggregateNetTrafficCounters(
+    const std::vector<NetTrafficCounters>& slots, NetTrafficCounters* out) {
+  if (!out || slots.empty()) return false;
+  NetTrafficCounters total{};
+  const auto add = [](std::uint64_t* sum, std::uint64_t value) {
+    if (value > std::numeric_limits<std::uint64_t>::max() - *sum) {
+      return false;
+    }
+    *sum += value;
+    return true;
+  };
+  for (const auto& slot : slots) {
+    if (!add(&total.rcv_bytes, slot.rcv_bytes) ||
+        !add(&total.rcv_packets, slot.rcv_packets) ||
+        !add(&total.snd_bytes, slot.snd_bytes) ||
+        !add(&total.snd_packets, slot.snd_packets)) return false;
+  }
+  *out = total;
+  return true;
+}
+
 inline NetTrafficCounters TrafficCounters(const NetRawSample& sample) {
   return {sample.rcv_bytes, sample.rcv_packets, sample.snd_bytes,
           sample.snd_packets};

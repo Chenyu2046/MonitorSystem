@@ -168,7 +168,12 @@ bool NetEbpfMonitor::InitEbpf() {
   }
   per_cpu_stats_.resize(static_cast<size_t>(possible_cpus));
 
-  if (bpf_map__max_entries(skel_->maps.net_stats_map) < 64) {
+  const auto* stats_map = skel_->maps.net_stats_map;
+  if (bpf_map__type(stats_map) != BPF_MAP_TYPE_PERCPU_HASH ||
+      bpf_map__key_size(stats_map) != sizeof(std::uint32_t) ||
+      bpf_map__value_size(stats_map) != sizeof(NetStats) ||
+      bpf_map__max_entries(stats_map) < 64) {
+    std::cerr << "Unexpected per-CPU network map layout" << std::endl;
     return false;
   }
 
@@ -183,6 +188,21 @@ bool NetEbpfMonitor::InitEbpf() {
   std::vector<std::uint32_t> ifindexes;
   ifindexes.reserve(interfaces.size());
   for (const auto& row : interfaces) ifindexes.push_back(row.ifindex);
+
+  // Create a zero slot for each expected device before attaching any
+  // program. This distinguishes a genuinely idle interface from an absent
+  // map key later, without overwriting a live counter. User-space update of
+  // a per-CPU map supplies one 8-byte-aligned value per possible CPU; the
+  // NetStats layout check above and static_assert match its 4*u64 ABI.
+  for (const auto ifindex : ifindexes) {
+    if (bpf_map_update_elem(map_fd_, &ifindex, per_cpu_stats_.data(),
+                            BPF_NOEXIST) != 0) {
+      std::cerr << "Failed to initialize per-CPU network counter key"
+                << " ifindex=" << ifindex << std::endl;
+      return false;
+    }
+  }
+
   const int ingress_fd = bpf_program__fd(skel_->progs.tc_ingress);
   const int egress_fd = bpf_program__fd(skel_->progs.tc_egress);
   if (ingress_fd < 0 || egress_fd < 0) {
@@ -256,23 +276,12 @@ bool NetEbpfMonitor::ReadAggregatedStats(uint32_t ifindex, NetStats* stats) {
   if (!stats || per_cpu_stats_.empty()) {
     return false;
   }
+  // All expected interfaces were seeded before attachment. A missing key
+  // is an unavailable source, never a valid all-zero traffic observation.
   if (bpf_map_lookup_elem(map_fd_, &ifindex, per_cpu_stats_.data()) != 0) {
-    if (errno == ENOENT) {
-      *stats = {};
-      return true;
-    }
     return false;
   }
-
-  // Per-CPU map 每个槽位对应一个 CPU，需要在用户态相加后再计算速率。
-  *stats = {};
-  for (const auto& cpu_stats : per_cpu_stats_) {
-    stats->rcv_bytes += cpu_stats.rcv_bytes;
-    stats->rcv_packets += cpu_stats.rcv_packets;
-    stats->snd_bytes += cpu_stats.snd_bytes;
-    stats->snd_packets += cpu_stats.snd_packets;
-  }
-  return true;
+  return detail::AggregateNetTrafficCounters(per_cpu_stats_, stats);
 }
 
 CollectStatus NetEbpfMonitor::UpdateOnce(

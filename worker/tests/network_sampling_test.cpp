@@ -87,6 +87,34 @@ void TestLastLineWithoutNewline() {
             output.size() == 1 && output.front().name == "eth0",
         "a complete final row need not have a newline");
 }
+void TestCheckedPerCpuAggregation() {
+  using monitor::detail::AggregateNetTrafficCounters;
+  using monitor::detail::NetTrafficCounters;
+  NetTrafficCounters total{};
+  Check(AggregateNetTrafficCounters(
+            {{2, 3, 4, 5}, {}, {7, 8, 9, 10}}, &total) &&
+            total.rcv_bytes == 9 && total.rcv_packets == 11 &&
+            total.snd_bytes == 13 && total.snd_packets == 15,
+        "sum across actual per-CPU values, including idle CPU");
+  Check(AggregateNetTrafficCounters({{}, {}}, &total) &&
+            total.rcv_bytes == 0 && total.snd_packets == 0,
+        "actual all-zero slots are a valid idle measurement");
+  total = {1, 2, 3, 4};
+  constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+  for (const auto limits : {NetTrafficCounters{maximum, 0, 0, 0},
+                            NetTrafficCounters{0, maximum, 0, 0},
+                            NetTrafficCounters{0, 0, maximum, 0},
+                            NetTrafficCounters{0, 0, 0, maximum}}) {
+    Check(!AggregateNetTrafficCounters({limits, {1, 1, 1, 1}}, &total),
+          "overflow in any aggregate field must reject sample");
+    Check(total.rcv_bytes == 1 && total.rcv_packets == 2 &&
+              total.snd_bytes == 3 && total.snd_packets == 4,
+          "overflow cannot publish partial aggregate");
+  }
+  Check(!AggregateNetTrafficCounters({}, &total),
+        "no CPU slots means unavailable, not a zero counter");
+}
+
 void TestRateArithmetic() {
   using monitor::detail::ComputeNetworkRates;
   using monitor::detail::NetTrafficCounters;
@@ -233,6 +261,7 @@ int main() {
   TestMalformedSnapshotIsTransactional();
   TestLastLineWithoutNewline();
   TestRateArithmetic();
+  TestCheckedPerCpuAggregation();
   TestBaselinesFollowNetworkIdentity();
   TestWholeCycleRatePublication();
   TestResolveSnapshotIdentity();
