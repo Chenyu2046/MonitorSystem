@@ -202,6 +202,24 @@ if(BUILD_TESTING)
     add_test(NAME perf_log_log_gate COMMAND perf_log_test log_gate)
     add_test(NAME perf_log_trace_gate COMMAND perf_log_test trace_gate)
 
+    find_program(MONITOR_PYTHON3_EXECUTABLE NAMES python3)
+    if(MONITOR_PYTHON3_EXECUTABLE)
+        set(PROBE_CLI_FLAGS)
+        if(NOT EBPF_FOUND)
+            set(PROBE_CLI_FLAGS --no-ebpf)
+        endif()
+        add_test(NAME probe_experiment_cli_test
+            COMMAND ${MONITOR_PYTHON3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/probe_experiment_cli_test.py
+                $<TARGET_FILE:worker> ${PROBE_CLI_FLAGS})
+        add_test(NAME probe_evidence_report_tests
+            COMMAND ${MONITOR_PYTHON3_EXECUTABLE} -m unittest discover
+                -s ${PROJECT_SOURCE_DIR}/benchmark/probe_reliability
+                -p test_report.py)
+        set_tests_properties(probe_experiment_cli_test probe_evidence_report_tests
+            PROPERTIES ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1" TIMEOUT 30)
+    endif()
+
     # Building this test does not attach anything. Running the binary requires
     # a dedicated Linux lab with real loaded probes and caller authorization.
     if(EBPF_FOUND)
