@@ -87,7 +87,7 @@ def reasons(arm, protocol):
             issues.append(f"{phase}:insufficient_successful_manager_rpc")
         if phase == "load":
             if (not samples or any(not sample["workload_alive"] for sample in samples)
-                    or statistics.median([sample.get("workload_cpu_percent_one_core", 0) for sample in samples]) <= 25.0):
+                    or statistics.median([sample.get("workload_cpu_percent_one_core", 0) for sample in samples]) < 50.0 * protocol["cpu_workers"]):
                 issues.append("load:owned_cpu_workload_unconfirmed")
         elif any(sample["workload_alive"] for sample in samples):
             issues.append(f"{phase}:unexpected_load_process")
