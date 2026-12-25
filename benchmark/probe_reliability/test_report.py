@@ -489,5 +489,21 @@ class EvidenceIntegrityTests(unittest.TestCase):
                 self.assertFalse(result["arms"][0]["accepted"])
 
 
+class CoverageTests(unittest.TestCase):
+    def test_sparse_worker_ack_coverage_rejected_even_with_cpu_windows(self):
+        for keep_observations in (False, True):
+            study = paired_study()
+            arm = study["arms"][0]
+            remaining = [row for row in arm["observations"] if row["phase"] != "idle"]
+            idle = [row for row in arm["observations"] if row["phase"] == "idle"]
+            discarded = {row["sample_sequence"] for row in idle[2:]}
+            if not keep_observations:
+                arm["observations"] = sorted(remaining + idle[:2], key=lambda row: row["elapsed_s"])
+            arm["rpc"] = [row for row in arm["rpc"] if row["sample_sequence"] not in discarded]
+            result = report.verify_and_summarize(study)
+            self.assertFalse(result["arms"][0]["accepted"])
+            self.assertIn("coverage", result["arms"][0]["reasons"][0])
+
+
 if __name__ == "__main__":
     unittest.main()

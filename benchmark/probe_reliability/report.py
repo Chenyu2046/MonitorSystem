@@ -344,6 +344,13 @@ def validate_startup(arm):
     return tuple(intervals)
 
 
+def minimum_observations(boundaries, phase):
+    # Registered cadence is one second. Avoid floating-point ceil inflation
+    # when monotonic boundary subtraction lands just above a whole number.
+    start, end = boundaries[phase]
+    return max(2, math.ceil(.70 * (end-start) - 1e-6))
+
+
 def validate_observations(arm, boundaries):
     observations = arr(get(arm, "observations", "arm"), "observations")
     by_phase = {phase: [] for phase in PHASES}
@@ -400,7 +407,8 @@ def validate_observations(arm, boundaries):
         if phase in MEASURED_PHASES:
             require(ready and snapshot_ok, f"{where}: diagnostic probes unavailable")
     for phase in MEASURED_PHASES:
-        require(len(by_phase[phase]) >= 2, f"{phase}: insufficient live Worker observations")
+        require(len(by_phase[phase]) >= minimum_observations(boundaries, phase),
+                f"{phase}: insufficient live Worker observation coverage")
     if arm["mode"] == "adaptive":
         idle = by_phase["idle"]
         require(all(row["state"] == "NORMAL" and not row["requested"] for row in idle),
@@ -424,8 +432,8 @@ def validate_rpc(arm, boundaries, observations=None):
     phase_joins = {phase: 0 for phase in MEASURED_PHASES}
     for phase in MEASURED_PHASES:
         require(sum(isinstance(row, dict) and row.get("phase") == phase
-                    and row.get("success") is True for row in records) >= 2,
-                f"{phase}: fewer than two successful live RPCs")
+                    and row.get("success") is True for row in records) >= minimum_observations(boundaries, phase),
+                f"{phase}: insufficient successful live RPC coverage")
     for index, row in enumerate(records):
         where = f"rpc[{index}]"
         obj(row, where)
@@ -456,7 +464,8 @@ def validate_rpc(arm, boundaries, observations=None):
         validate_phase_time(phase, elapsed, boundaries, where)
     if observed_sequences is not None:
         for phase, count in phase_joins.items():
-            require(count >= 2, f"{phase}: insufficient same-phase acknowledged observations")
+            require(count >= minimum_observations(boundaries, phase),
+                    f"{phase}: insufficient same-phase acknowledged observation coverage")
     return len(sequences)
 
 
@@ -623,7 +632,13 @@ def evaluate_arm(arm, evidence):
     except EvidenceError as error:
         result["reasons"].append(f"independent verifier: {error}")
         return result
+    observed_by_sequence = {row["sample_sequence"]: row for row in arm["observations"]}
+    same_phase_acks = {phase: sum(row["success"] and row["phase"] == phase and
+                                observed_by_sequence[row["sample_sequence"]]["phase"] == phase
+                                for row in arm["rpc"])
+                       for phase in MEASURED_PHASES}
     result.update(accepted=True, startup_intervals_ms=list(startup), metrics=metrics,
+                  same_phase_rpc_counts=same_phase_acks,
                   lifecycle=stats, successful_rpc_sequences=rpc_count,
                   observed_samples={phase: len(rows) for phase, rows in observations.items()})
     return result
@@ -646,6 +661,11 @@ def paired_results(evidence, evaluated):
                 item["reasons"].extend(f"{mode}: {reason}" for reason in members[mode]["reasons"])
         if not item["reasons"]:
             adaptive, always = [members[mode] for mode in MODES]
+            for phase in MEASURED_PHASES:
+                max_difference = math.ceil(.20*evidence["protocol"]["phase_seconds"][phase])
+                for field in ("observed_samples", "same_phase_rpc_counts"):
+                    if abs(adaptive[field][phase] - always[field][phase]) > max_difference:
+                        item["reasons"].append(f"{phase}: unequal {field} coverage between modes")
             if adaptive["startup_intervals_ms"] != always["startup_intervals_ms"]:
                 item["reasons"].append("Worker sampling intervals differ between arms")
             load_a, load_b = [arm["metrics"]["load"]["workload_cpu_mean_one_core_pct"]

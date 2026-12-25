@@ -74,7 +74,8 @@ def reasons(arm, protocol):
                 coverage += measured
             if coverage < .70 * phase_duration:
                 issues.append(f"{phase}:insufficient_process_window_coverage")
-        if len(rows) < 2:
+        minimum_observations = max(2, math.ceil(.70 * phase_duration / cadence))
+        if len(rows) < minimum_observations:
             issues.append(f"{phase}:insufficient_worker_observations")
         for row in rows:
             needed = expected_probes(mode, row["state"])
@@ -88,7 +89,7 @@ def reasons(arm, protocol):
                   and rpc["sample_sequence"] in observation_by_seq
                   and observation_by_seq[rpc["sample_sequence"]]["phase"] == phase
                   and rpc["elapsed_s"] >= observation_by_seq[rpc["sample_sequence"]]["elapsed_s"]]
-        if len(joined) < 2 or any(not rpc["success"] for rpc in phase_acks):
+        if len(joined) < minimum_observations or any(not rpc["success"] for rpc in phase_acks):
             issues.append(f"{phase}:insufficient_successful_manager_rpc")
         if phase == "load":
             if (not samples or any(not sample["workload_alive"] for sample in samples)

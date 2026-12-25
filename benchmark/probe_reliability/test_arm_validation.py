@@ -92,5 +92,12 @@ class ValidationTests(unittest.TestCase):
                 self.assertIn("owned_tc_filter_cleanup_unconfirmed", reasons(arm, protocol))
 
 
+    def test_sparse_observations_or_acks_are_not_good_cpu_comparison(self):
+        arm, protocol = fixture()
+        arm["observations"].pop(0)
+        self.assertIn("idle:insufficient_worker_observations", reasons(arm, protocol))
+        self.assertIn("idle:insufficient_successful_manager_rpc", reasons(arm, protocol))
+
+
 if __name__ == "__main__":
     unittest.main()
