@@ -195,6 +195,63 @@ void TestFullMmapPrefixAtCapacity() {
   assert(output.back().name == "cpu355");
 }
 
+void TestCpuSamplerTopologyAndResetRecovery() {
+  using monitor::CollectStatus;
+  using monitor::cpu_mmap_detail::NamedCpuRecord;
+  monitor::cpu_stat_detail::CpuStatSampler sampler;
+  const auto sample = [](const char* name, std::uint64_t user,
+                         std::uint64_t idle) {
+    auto raw = RawCpu(name, user);
+    raw.idle = idle;
+    return NamedCpuRecord<cpu_stat>{name, raw};
+  };
+  monitor::proto::MonitorInfo message;
+  assert(sampler.Observe({sample("cpu0", 100, 900), sample("cpu1", 200, 800)},
+                         &message) == CollectStatus::kNotReady);
+  assert(message.cpu_stat_size() == 0);
+
+  // Reordered records still use the per-name baseline.
+  assert(sampler.Observe({sample("cpu1", 220, 880), sample("cpu0", 110, 990)},
+                         &message) == CollectStatus::kOk);
+  assert(message.cpu_stat_size() == 2);
+  assert(message.cpu_stat(0).cpu_name() == "cpu1");
+  assert(message.cpu_stat(0).cpu_percent() == 20.0f);
+  assert(message.cpu_stat(1).cpu_percent() == 10.0f);
+  message.Clear();
+
+  assert(sampler.Observe({sample("cpu0", 120, 1080)}, &message) ==
+         CollectStatus::kNotReady);  // cpu1 removed
+  assert(message.cpu_stat_size() == 0);
+  assert(sampler.Observe({sample("cpu0", 130, 1170)}, &message) ==
+         CollectStatus::kOk);
+  assert(message.cpu_stat_size() == 1);
+  message.Clear();
+
+  assert(sampler.Observe({sample("cpu0", 140, 1260), sample("cpu1", 300, 900)},
+                         &message) == CollectStatus::kNotReady);
+  assert(message.cpu_stat_size() == 0);  // cpu1 must warm up again
+  assert(sampler.Observe({sample("cpu0", 150, 1350), sample("cpu1", 320, 980)},
+                         &message) == CollectStatus::kOk);
+  assert(message.cpu_stat_size() == 2);
+  assert(message.cpu_stat(1).cpu_percent() == 20.0f);
+  message.Clear();
+
+  // Reset or zero-delta of one CPU must not publish the other CPU alone.
+  assert(sampler.Observe({sample("cpu0", 10, 90), sample("cpu1", 340, 1060)},
+                         &message) == CollectStatus::kNotReady);
+  assert(message.cpu_stat_size() == 0);
+  assert(sampler.Observe({sample("cpu0", 20, 180), sample("cpu1", 360, 1140)},
+                         &message) == CollectStatus::kOk);
+  message.Clear();
+  assert(sampler.Observe({sample("cpu0", 20, 180), sample("cpu1", 380, 1220)},
+                         &message) == CollectStatus::kNotReady);
+  assert(message.cpu_stat_size() == 0);
+  sampler.Reset();
+  assert(sampler.Observe({sample("cpu0", 30, 270), sample("cpu1", 400, 1300)},
+                         &message) == CollectStatus::kNotReady);
+  assert(message.cpu_stat_size() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -206,5 +263,6 @@ int main() {
   TestCpuNameBoundsAndCapacity();
   TestCpuSnapshotValidationAndBoundedRetry();
   TestFullMmapPrefixAtCapacity();
+  TestCpuSamplerTopologyAndResetRecovery();
   return 0;
 }

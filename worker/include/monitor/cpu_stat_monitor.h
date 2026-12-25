@@ -79,12 +79,25 @@ struct CpuStatDelta {
 CpuStatDelta ComputeCpuStatDelta(const CpuStatSnapshot& current,
                                  const CpuStatSnapshot& previous);
 
+// Deterministic consumer of one validated userspace CPU snapshot. This cache
+// commits only complete snapshots and is reset across device/topology failures.
+class CpuStatSampler {
+ public:
+  CollectStatus Observe(
+      const std::vector<cpu_mmap_detail::NamedCpuRecord<cpu_stat>>& current,
+      monitor::proto::MonitorInfo* monitor_info);
+  void Reset() { baseline_.clear(); }
+
+ private:
+  std::unordered_map<std::string, CpuStatSnapshot> baseline_;
+};
+
 }  // namespace cpu_stat_detail
 
 /**
  * @brief 采集并上报每个 CPU 核的 CPU 时间占比。
  *
- * cpu_stat_map_ 是按 cpu 名称索引的前一轮累计快照缓存；该缓存只服务
+ * sampler_ 按 CPU 名称保留前一轮累计快照；该缓存只服务
  * Worker 当前采集线程，不把逐核数据提前聚合成主机平均值。
  */
 class CpuStatMonitor : public MonitorInter {
@@ -96,11 +109,10 @@ class CpuStatMonitor : public MonitorInter {
    */
   bool Init() override;
   CollectStatus UpdateOnce(monitor::proto::MonitorInfo* monitor_info) override;
-  void Stop() override {}
+  void Stop() override { sampler_.Reset(); }
 
  private:
-  std::unordered_map<std::string, cpu_stat_detail::CpuStatSnapshot>
-      cpu_stat_map_;
+  cpu_stat_detail::CpuStatSampler sampler_;
 };
 
 }  // namespace monitor

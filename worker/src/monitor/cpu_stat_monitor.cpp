@@ -50,87 +50,67 @@ CpuStatDelta ComputeCpuStatDelta(const CpuStatSnapshot& current,
   return delta;
 }
 
-}  // namespace cpu_stat_detail
-
-bool CpuStatMonitor::Init() {
-  const long configured_cpus = sysconf(_SC_NPROCESSORS_CONF);
-  if (configured_cpus > 256) return false;
-  const int fd = open("/dev/cpu_stat_monitor", O_RDONLY);
-  if (fd < 0) return false;
-  const std::size_t size = sizeof(cpu_stat) * 256;
-  void* address = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
-  const bool valid = address != MAP_FAILED;
-  if (valid) munmap(address, size);
-  close(fd);
-  return valid;
+CpuStatSnapshot FromRaw(const cpu_stat& raw) {
+  CpuStatSnapshot snapshot;
+  snapshot.user = raw.user;
+  snapshot.nice = raw.nice;
+  snapshot.system = raw.system;
+  snapshot.idle = raw.idle;
+  snapshot.io_wait = raw.iowait;
+  snapshot.irq = raw.irq;
+  snapshot.soft_irq = raw.softirq;
+  snapshot.steal = raw.steal;
+  snapshot.guest = raw.guest;
+  snapshot.guest_nice = raw.guest_nice;
+  return snapshot;
 }
 
-CollectStatus CpuStatMonitor::UpdateOnce(
+CollectStatus CpuStatSampler::Observe(
+    const std::vector<cpu_mmap_detail::NamedCpuRecord<cpu_stat>>& current,
     monitor::proto::MonitorInfo* monitor_info) {
   if (!monitor_info) return CollectStatus::kError;
-  const int fd = open("/dev/cpu_stat_monitor", O_RDONLY);
-  if (fd < 0) return CollectStatus::kError;
-  constexpr std::size_t kMaxCpus = 256;
-  const std::size_t size = sizeof(cpu_stat) * kMaxCpus;
-  void* address = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
-  if (address == MAP_FAILED) {
-    close(fd);
+  if (current.empty() || current.size() > cpu_mmap_detail::kMaxCpus) {
+    Reset();
     return CollectStatus::kError;
   }
 
-  const auto* mapped = static_cast<const cpu_stat*>(address);
-  struct Raw {
-    std::string name;
-    cpu_stat_detail::CpuStatSnapshot snapshot;
-  };
-  std::vector<Raw> current;
-  for (std::size_t i = 0; i < kMaxCpus && mapped[i].cpu_name[0] != '\0'; ++i) {
-    Raw raw;
-    raw.name = mapped[i].cpu_name;
-    raw.snapshot.user = mapped[i].user;
-    raw.snapshot.nice = mapped[i].nice;
-    raw.snapshot.system = mapped[i].system;
-    raw.snapshot.idle = mapped[i].idle;
-    raw.snapshot.io_wait = mapped[i].iowait;
-    raw.snapshot.irq = mapped[i].irq;
-    raw.snapshot.soft_irq = mapped[i].softirq;
-    raw.snapshot.steal = mapped[i].steal;
-    raw.snapshot.guest = mapped[i].guest;
-    raw.snapshot.guest_nice = mapped[i].guest_nice;
-    current.push_back(std::move(raw));
-  }
-  munmap(address, size);
-  close(fd);
-  if (current.empty()) return CollectStatus::kError;
-
-  bool not_ready = false;
+  // Every accepted sample refreshes the entire baseline set, not just keys
+  // that happened to be present today. A removal/addition invalidates one
+  // interval; returning CPU names cannot reuse stale pre-hotplug counters.
+  decltype(baseline_) next;
+  next.reserve(current.size());
+  bool not_ready = baseline_.size() != current.size();
   struct Report {
-    Raw current;
-    cpu_stat_detail::CpuStatDelta delta;
+    std::string name;
+    CpuStatDelta delta;
   };
   std::vector<Report> report;
   report.reserve(current.size());
-  for (const auto& raw : current) {
-    const auto it = cpu_stat_map_.find(raw.name);
-    if (it == cpu_stat_map_.end()) {
+
+  for (const auto& item : current) {
+    const auto snapshot = FromRaw(item.raw);
+    if (!next.emplace(item.name, snapshot).second) {
+      Reset();
+      return CollectStatus::kError;
+    }
+    const auto it = baseline_.find(item.name);
+    if (it == baseline_.end()) {
       not_ready = true;
       continue;
     }
-    const auto delta = cpu_stat_detail::ComputeCpuStatDelta(
-        raw.snapshot, it->second);
+    const auto delta = ComputeCpuStatDelta(snapshot, it->second);
     if (!delta.IsReportable()) not_ready = true;
-    report.push_back({raw, delta});
+    report.push_back({item.name, delta});
   }
-  for (const auto& raw : current) {
-    cpu_stat_map_[raw.name] = raw.snapshot;
-  }
+  baseline_ = std::move(next);
   if (not_ready) return CollectStatus::kNotReady;
 
+  // Do not publish partial protobuf samples if any CPU was unreportable.
   for (const auto& item : report) {
     const auto& delta = item.delta;
     auto* message = monitor_info->add_cpu_stat();
     const double total = static_cast<double>(delta.total);
-    message->set_cpu_name(item.current.name);
+    message->set_cpu_name(item.name);
     message->set_cpu_percent(delta.busy * 100.0 / total);
     message->set_usr_percent(delta.user * 100.0 / total);
     message->set_system_percent(delta.system * 100.0 / total);
@@ -142,6 +122,46 @@ CollectStatus CpuStatMonitor::UpdateOnce(
     message->set_sample_valid(true);
   }
   return CollectStatus::kOk;
+}
+
+}  // namespace cpu_stat_detail
+
+namespace {
+constexpr const char* kCpuStatDevice = "/dev/cpu_stat_monitor";
+}
+
+bool CpuStatMonitor::Init() {
+  sampler_.Reset();
+  if (!cpu_mmap_detail::SupportedCpuCapacity(sysconf(_SC_NPROCESSORS_CONF))) {
+    return false;
+  }
+  const cpu_mmap_detail::ReadOnlyCpuMapping<cpu_stat> mapping(kCpuStatDevice);
+  return mapping.valid();
+}
+
+CollectStatus CpuStatMonitor::UpdateOnce(
+    monitor::proto::MonitorInfo* monitor_info) {
+  if (!monitor_info) return CollectStatus::kError;
+  if (!cpu_mmap_detail::SupportedCpuCapacity(sysconf(_SC_NPROCESSORS_CONF))) {
+    sampler_.Reset();
+    return CollectStatus::kError;
+  }
+  std::vector<cpu_mmap_detail::NamedCpuRecord<cpu_stat>> current;
+  {
+    const cpu_mmap_detail::ReadOnlyCpuMapping<cpu_stat> mapping(kCpuStatDevice);
+    if (!mapping.valid()) {
+      sampler_.Reset();
+      return CollectStatus::kError;
+    }
+    const auto status = cpu_mmap_detail::ReadStableCpuSnapshot<cpu_stat>(
+        [&mapping](std::size_t index) { return mapping.Read(index); }, &current);
+    if (status != CollectStatus::kOk) {
+      // No trustworthy continuity through a failed/moving device image.
+      sampler_.Reset();
+      return status;
+    }
+  }
+  return sampler_.Observe(current, monitor_info);
 }
 
 }  // namespace monitor
