@@ -160,10 +160,78 @@ void TestPerProbeBackoff() {
   REQUIRE(c.Status(ProbeKind::kTcp).retry_count == 0);
 }
 
+void TestProfileLifecycleAndReset() {
+  const auto t = Clock::time_point{} + 100s;
+  auto calls = std::make_shared<Calls>();
+  {
+    ProbeController c({}, 49, 5, DiagnosticProbeMode::kAdaptive, true, false,
+                      std::make_unique<FakeBackend>(calls));
+    REQUIRE(c.Apply(State::kProfiling, ProfileType::kOnCpu, t));
+    REQUIRE(c.Status(ProbeKind::kOnCpuProfile).attached);
+    REQUIRE(c.Apply(State::kProfiling, ProfileType::kOnCpu, t + 1s));
+    REQUIRE(calls->attach[Index(ProbeKind::kOnCpuProfile)] == 1);
+    REQUIRE(c.Apply(State::kProfiling, ProfileType::kOffCpu, t + 2s));
+    REQUIRE(calls->detach[Index(ProbeKind::kOnCpuProfile)] == 1);
+    REQUIRE(calls->attach[Index(ProbeKind::kOffCpuProfile)] == 1);
+    REQUIRE(calls->attach[Index(ProbeKind::kTcp)] == 1);
+    REQUIRE(c.Apply(State::kProfiling, ProfileType::kOffCpu, t + 6s));
+    REQUIRE(c.Status(ProbeKind::kOffCpuProfile).attached);
+    REQUIRE(c.Apply(State::kProfiling, ProfileType::kOffCpu, t + 7s));
+    REQUIRE(!c.Status(ProbeKind::kOffCpuProfile).requested);
+    REQUIRE(calls->detach[Index(ProbeKind::kOffCpuProfile)] == 1);
+    REQUIRE(c.Apply(State::kProfiling, ProfileType::kOnCpu, t + 10s));
+    REQUIRE(!c.Status(ProbeKind::kOnCpuProfile).requested);
+    REQUIRE(calls->attach[Index(ProbeKind::kOnCpuProfile)] == 1);
+    REQUIRE(calls->attach[Index(ProbeKind::kTcp)] == 1);
+    REQUIRE(c.Apply(State::kCooldown, ProfileType::kOffCpu, t + 11s));
+    REQUIRE(c.Apply(State::kProfiling, ProfileType::kOnCpu, t + 12s));
+    REQUIRE(calls->attach[Index(ProbeKind::kOnCpuProfile)] == 2);
+    REQUIRE(c.Status(ProbeKind::kOnCpuProfile).attached);
+
+    const auto count = c.ApplyCount();
+    c.Reset();
+    REQUIRE(c.DesiredProbes().empty());
+    for (auto active : calls->attached) REQUIRE(!active);
+    REQUIRE(c.ApplyCount() == count);
+    REQUIRE(calls->attach == calls->detach);
+    const auto detach = calls->detach;
+    c.Reset();
+    REQUIRE(calls->detach == detach);
+    REQUIRE(c.Apply(State::kNormal, ProfileType::kOnCpu, t + 13s));
+    REQUIRE(c.ApplyCount() == count + 1);
+    REQUIRE(c.Apply(State::kProfiling, ProfileType::kOffCpu, t + 14s));
+    REQUIRE(c.Status(ProbeKind::kOffCpuProfile).attached);
+  }
+  REQUIRE(calls->attach == calls->detach);  // destructor closes active session.
+}
+
+void TestAlwaysOnAndStackGate() {
+  const auto t = Clock::time_point{} + 100s;
+  auto calls = std::make_shared<Calls>();
+  ProbeController c({}, 49, 5, DiagnosticProbeMode::kAlwaysOn, false, false,
+                    std::make_unique<FakeBackend>(calls));
+  REQUIRE(c.Apply(State::kNormal, ProfileType::kOnCpu, t));
+  REQUIRE(c.DesiredProbes().size() == 3);
+  for (const auto kind : {ProbeKind::kTcp, ProbeKind::kBlockIo,
+                          ProbeKind::kScheduler}) {
+    REQUIRE(c.Status(kind).attached);
+  }
+  for (auto state : {State::kSuspect, State::kDiagnostic, State::kCooldown,
+                      State::kProfiling, State::kNormal}) {
+    REQUIRE(c.Apply(state, ProfileType::kOffCpu, t + 10s));
+    REQUIRE(c.DesiredProbes().size() == 3);
+    REQUIRE(c.ApplyCount() == 1);
+  }
+  REQUIRE(calls->attach == (std::array<int, 5>{1, 1, 1, 0, 0}));
+  REQUIRE(calls->detach == (std::array<int, 5>{}));
+}
+
 }  // namespace
 
 int main() {
   TestRetainDesiredProbes();
   TestPerProbeBackoff();
+  TestProfileLifecycleAndReset();
+  TestAlwaysOnAndStackGate();
   std::cout << "PASS deterministic probe reconciliation tests (fake backend, no kernel measurements)\n";
 }
