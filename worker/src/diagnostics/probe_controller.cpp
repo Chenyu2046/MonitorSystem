@@ -232,14 +232,15 @@ int ReadPerCpuHash(const LoadedProbe& loaded, const char* name,
 
 /** A negative stack id is a legitimate failed kernel stack capture. Preserve
  * the count with no addresses; a failed lookup of a positive id is different. */
-int ReadStackTrace(int map_fd, std::int32_t stack_id,
+int ReadStackTrace(const MapDescriptor& map, std::int32_t stack_id,
                    std::vector<std::uint64_t>* addresses) {
-  if (!addresses || map_fd < 0) return -EINVAL;
+  if (!addresses || map.fd < 0) return -EINVAL;
   addresses->clear();
+  if (!detail::ValidProfileStackId(stack_id, map.max_entries)) return -ERANGE;
   if (stack_id < 0) return 0;
 
   std::array<std::uint64_t, kMaxProfileStackDepth> values{};
-  const int error = LookupMap(map_fd, &stack_id, values.data());
+  const int error = LookupMap(map.fd, &stack_id, values.data());
   if (error) return error;
   addresses->reserve(kMaxProfileStackDepth);
   for (const auto address : values) {
@@ -550,6 +551,10 @@ int ReadOnCpuMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
         sample.pid = key.pid;
         sample.user_stack_id = key.user_stack_id;
         sample.kernel_stack_id = key.kernel_stack_id;
+        if (!detail::ValidProfileStackId(sample.user_stack_id, stack_map.max_entries) ||
+            !detail::ValidProfileStackId(sample.kernel_stack_id, stack_map.max_entries)) {
+          return -ERANGE;
+        }
         for (const auto& value : per_cpu) {
           if (!detail::CheckedCounterAdd(value.samples, &sample.samples)) {
             return -EOVERFLOW;
@@ -563,10 +568,10 @@ int ReadOnCpuMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
   return detail::MaterializeProfileTop(
       &records, detail::OnCpuRanksBefore, [&](OnCpuProfileSample& sample) {
         const int user_error = ReadStackTrace(
-            stack_map.fd, sample.user_stack_id, &sample.user_stack);
+            stack_map, sample.user_stack_id, &sample.user_stack);
         if (user_error) return user_error;
         return ReadStackTrace(
-            stack_map.fd, sample.kernel_stack_id, &sample.kernel_stack);
+            stack_map, sample.kernel_stack_id, &sample.kernel_stack);
       });
 }
 
@@ -581,6 +586,9 @@ int ReadOffCpuMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
         OffCpuProfileSample sample;
         sample.pid = key.pid;
         sample.kernel_stack_id = key.kernel_stack_id;
+        if (!detail::ValidProfileStackId(sample.kernel_stack_id, stack_map.max_entries)) {
+          return -ERANGE;
+        }
         for (const auto& value : per_cpu) {
           if (!detail::CheckedCounterAdd(value.total_duration_ns,
                                          &sample.total_duration_ns) ||
@@ -598,7 +606,7 @@ int ReadOffCpuMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
   return detail::MaterializeProfileTop(
       &records, detail::OffCpuRanksBefore,
       [&](OffCpuProfileSample& sample) {
-        return ReadStackTrace(stack_map.fd, sample.kernel_stack_id,
+        return ReadStackTrace(stack_map, sample.kernel_stack_id,
                               &sample.kernel_stack);
       });
 }

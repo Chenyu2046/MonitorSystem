@@ -621,6 +621,22 @@ void TestMapSchemaFailClosed() {
   REQUIRE(!SameProbeMapSchema(expected, {7, 16, 12, 4096}));
 }
 
+void TestProfileStackIdBounds() {
+  using monitor::diagnostics::detail::ValidProfileStackId;
+  REQUIRE(ValidProfileStackId(-EFAULT, 16384));
+  REQUIRE(ValidProfileStackId(0, 16384));
+  REQUIRE(ValidProfileStackId(16383, 16384));
+  REQUIRE(!ValidProfileStackId(16384, 16384));
+  REQUIRE(!ValidProfileStackId(0, 0));
+  REQUIRE(!ValidProfileStackId(-EFAULT, 0));
+  // The kernel rounds a non-power-of-two stack map size to bucket count.
+  REQUIRE(ValidProfileStackId(7, 5));
+  REQUIRE(!ValidProfileStackId(8, 5));
+  REQUIRE(ValidProfileStackId(std::numeric_limits<std::int32_t>::max(),
+                              std::uint32_t{1} << 31));
+  REQUIRE(!ValidProfileStackId(0, std::numeric_limits<std::uint32_t>::max()));
+}
+
 }  // namespace
 
 int main() {
@@ -642,5 +658,6 @@ int main() {
   TestBoundedProfileStackMaterialization();
   TestPerCpuScratchBounds();
   TestMapSchemaFailClosed();
+  TestProfileStackIdBounds();
   std::cout << "PASS deterministic probe reconciliation and native error-path tests (no live kernel measurements)\n";
 }
