@@ -136,6 +136,31 @@ void TestSoftIrqSamplerTopologyAndTiming() {
   assert(message.soft_irq(0).net_rx() == 0.0f);
 }
 
+void TestBackwardSoftIrqClockAndMalformedTopologyReset() {
+  using monitor::CollectStatus;
+  using monitor::cpu_softirq_detail::SoftIrqSampler;
+  using namespace std::chrono_literals;
+  const auto start = SoftIrqSampler::Clock::time_point{};
+  SoftIrqSampler sampler;
+  monitor::proto::MonitorInfo message;
+  assert(sampler.Observe({RawSoftIrq("cpu0", 100, 100)},
+                         start + 10s, &message) == CollectStatus::kNotReady);
+  assert(sampler.Observe({RawSoftIrq("cpu0", 110, 110)},
+                         start + 9s, &message) == CollectStatus::kNotReady);
+  assert(sampler.Observe({RawSoftIrq("cpu0", 120, 120)},
+                         start + 11s, &message) == CollectStatus::kNotReady);
+  assert(message.soft_irq_size() == 0);
+  assert(sampler.Observe({RawSoftIrq("cpu0", 130, 130),
+                          RawSoftIrq("cpu0", 140, 140)},
+                         start + 12s, &message) == CollectStatus::kError);
+  assert(sampler.Observe({RawSoftIrq("cpu0", 140, 140)},
+                         start + 13s, &message) == CollectStatus::kNotReady);
+  assert(message.soft_irq_size() == 0);
+  assert(sampler.Observe({RawSoftIrq("cpu0", 150, 150)},
+                         start + 14s, &message) == CollectStatus::kOk);
+  assert(message.soft_irq(0).net_rx() == 10.0f);
+}
+
 void TestSoftIrqMmapPrefixRejectsDuplicateNames() {
   using namespace monitor::cpu_mmap_detail;
   std::vector<NamedCpuRecord<softirq_stat>> output;
@@ -162,5 +187,6 @@ int main() {
   TestLateCounterResetAndOverflowAreAtomic();
   TestSoftIrqSamplerTopologyAndTiming();
   TestSoftIrqMmapPrefixRejectsDuplicateNames();
+  TestBackwardSoftIrqClockAndMalformedTopologyReset();
   return 0;
 }

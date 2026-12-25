@@ -9,6 +9,8 @@
 #include <cstring>
 #include <string>
 #include <limits>
+#include <filesystem>
+#include <iterator>
 
 #include "monitor/cpu_stat_monitor.h"
 #include "monitor/cpu_mmap_snapshot.h"
@@ -195,6 +197,52 @@ void TestFullMmapPrefixAtCapacity() {
   assert(output.back().name == "cpu355");
 }
 
+std::size_t CountOpenDescriptors() {
+  return static_cast<std::size_t>(std::distance(
+      std::filesystem::directory_iterator("/proc/self/fd"),
+      std::filesystem::directory_iterator()));
+}
+
+void TestCpuMappingOwnsFileDescriptorOnSuccessAndFailure() {
+  using namespace monitor::cpu_mmap_detail;
+  // A private fixture file exercises the real mmap/volatile-read/munmap path;
+  // it is not live kernel module evidence.
+  char path[] = "/tmp/kernscope-cpu-mmap-test-XXXXXX";
+  const int fd = mkstemp(path);
+  assert(fd >= 0);
+  assert(ftruncate(fd, sizeof(cpu_stat) * kMaxCpus) == 0);
+  auto expected = RawCpu("cpu12", 10);
+  expected.guest_nice = 123;
+  assert(pwrite(fd, &expected, sizeof(expected), 0) ==
+         static_cast<ssize_t>(sizeof(expected)));
+  assert(close(fd) == 0);
+
+  const auto before = CountOpenDescriptors();
+  {
+    ReadOnlyCpuMapping<cpu_stat> mapping(path);
+    assert(mapping.valid());
+    std::vector<NamedCpuRecord<cpu_stat>> records;
+    assert(ReadStableCpuSnapshot<cpu_stat>(
+               [&mapping](std::size_t index) { return mapping.Read(index); },
+               &records) == monitor::CollectStatus::kOk);
+    assert(records.size() == 1 && records[0].name == "cpu12");
+    assert(records[0].raw.user == 10 && records[0].raw.guest_nice == 123);
+  }
+  assert(unlink(path) == 0);
+  assert(CountOpenDescriptors() == before);
+
+  // /dev/null opens successfully but cannot be mmap'd: the failed mapping
+  // must still close its descriptor. The now-removed fixture exercises open
+  // failure without assuming any other path on the test host.
+  for (int attempt = 0; attempt < 25; ++attempt) {
+    const ReadOnlyCpuMapping<cpu_stat> failed_mmap("/dev/null");
+    assert(!failed_mmap.valid());
+    const ReadOnlyCpuMapping<cpu_stat> failed_open(path);
+    assert(!failed_open.valid());
+  }
+  assert(CountOpenDescriptors() == before);
+}
+
 void TestCpuSamplerTopologyAndResetRecovery() {
   using monitor::CollectStatus;
   using monitor::cpu_mmap_detail::NamedCpuRecord;
@@ -264,5 +312,6 @@ int main() {
   TestCpuSnapshotValidationAndBoundedRetry();
   TestFullMmapPrefixAtCapacity();
   TestCpuSamplerTopologyAndResetRecovery();
+  TestCpuMappingOwnsFileDescriptorOnSuccessAndFailure();
   return 0;
 }
