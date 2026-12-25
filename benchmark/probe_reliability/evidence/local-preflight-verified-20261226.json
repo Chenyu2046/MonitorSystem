@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "source_kind": "live_worker_probe_ab",
+  "study_complete": false,
+  "preflight_only": true,
+  "preflight_blockers": [
+    "missing_or_unreadable_kernel_device:cpu_stat_monitor",
+    "missing_or_unreadable_kernel_device:cpu_softirq_monitor"
+  ],
+  "planned_pairs": 3,
+  "accepted_pairs": [],
+  "comparison_status": "insufficient_complete_pairs",
+  "environment": {
+    "kernel": "6.18.64",
+    "arch": "x86_64",
+    "logical_cpus": 9,
+    "affinity_cpus": 9,
+    "clock_ticks": 100,
+    "page_size": 4096,
+    "python": "3.13.5",
+    "source_revision_declared": "14deffa4f45b7375274555b6c132bf743f105774",
+    "cgroup_root_cpu_max": null,
+    "cgroup_root_memory_max": null,
+    "worker_sha256": "fd6d27b126c2accb1131833d743e185d6f0674c5f537a9b42ee21a4a8233069d",
+    "manager_sha256": "a2c5765c1f86cf9263931f3aa77dc3af3142722fbea91dea5ce07d2b1049bd72",
+    "bpf_sha256": {
+      "tcp_diag.bpf.o": "0ae60d85f17dd10139bfe7c5da4b8df34eac2e303568b7ad12ab84a8cd1df856",
+      "block_io_diag.bpf.o": "6b1b6200d1260e052885ee658e7b688ab1ca673975e4d3a23bcddc332ca52066",
+      "sched_diag.bpf.o": "f470459cf5dcc0c02e0cd3c971f7b360b505f1f0308156a10290e69247b3e33b"
+    }
+  },
+  "protocol": {
+    "pairs": 3,
+    "seed": 20261226,
+    "sample_interval_s": 1,
+    "phase_seconds": {
+      "warmup": 10,
+      "idle": 20,
+      "load": 30,
+      "recovery": 45
+    },
+    "cpu_workers": 1,
+    "load_cpus": [
+      0
+    ],
+    "cooldown_sec": 10,
+    "minimum_load_cpu_percent_per_worker": 50,
+    "maximum_paired_load_cpu_difference_per_worker": 20,
+    "order": [
+      [
+        "adaptive",
+        "always-on"
+      ],
+      [
+        "always-on",
+        "adaptive"
+      ],
+      [
+        "adaptive",
+        "always-on"
+      ]
+    ]
+  },
+  "arms": [],
+  "pairs": [
+    {
+      "pair": 1,
+      "accepted": false,
+      "reasons": [
+        "adaptive: missing",
+        "always-on: missing"
+      ]
+    },
+    {
+      "pair": 2,
+      "accepted": false,
+      "reasons": [
+        "adaptive: missing",
+        "always-on: missing"
+      ]
+    },
+    {
+      "pair": 3,
+      "accepted": false,
+      "reasons": [
+        "adaptive: missing",
+        "always-on: missing"
+      ]
+    }
+  ],
+  "paired_summary": {},
+  "interpretation": "Adaptive minus always-on, negative means lower for this metric. Each pair is one replicate, not each process sample. No cross-host or production inference."
+}
