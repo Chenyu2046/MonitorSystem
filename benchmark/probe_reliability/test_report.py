@@ -141,5 +141,81 @@ class OrderAndSampleTests(unittest.TestCase):
             self.verify_samples()
 
 
+def observed_arm(mode="adaptive"):
+    fixture = sample_arm()
+    fixture["mode"] = mode
+    fixture["startup"] = {"probe_mode": mode, "ebpf_compiled": True,
+                          "stack_profiling_enabled": False,
+                          "normal_interval_ms": 1000, "suspect_interval_ms": 1000,
+                          "diagnostic_interval_ms": 1000}
+    fixture["observations"] = []
+    fixture["rpc"] = []
+    sequence = 0
+    for phase, (start, end) in fixture["phase_boundaries_s"].items():
+        for elapsed in range(start, end):
+            sequence += 1
+            state = "DIAGNOSTIC" if phase == "load" else "NORMAL"
+            probes = sorted(report.expected_probes(mode, state))
+            fixture["observations"].append({"phase": phase, "elapsed_s": elapsed+.5,
+                                            "sample_sequence": sequence, "state": state,
+                                            "requested": probes, "attached": probes.copy(),
+                                            "failed": [], "probe_snapshot_ok": probes.copy(),
+                                            "ready": True, "snapshot_ok": True})
+            fixture["rpc"].append({"phase": phase, "elapsed_s": elapsed+.7,
+                                   "sample_sequence": sequence, "success": True})
+    return fixture
+
+
+class ObservationTests(unittest.TestCase):
+    def test_real_modes_and_startup_contract(self):
+        for mode in report.MODES:
+            arm = observed_arm(mode)
+            self.assertEqual(report.validate_startup(arm), (1000, 1000, 1000))
+            result = report.validate_observations(arm, arm["phase_boundaries_s"])
+            self.assertEqual(len(result["load"]), 10)
+            self.assertEqual(report.validate_rpc(arm, arm["phase_boundaries_s"]), 45)
+
+    def test_no_ebpf_not_a_valid_live_measurement(self):
+        arm = observed_arm("always-on")
+        arm["startup"]["ebpf_compiled"] = False
+        with self.assertRaises(report.EvidenceError):
+            report.validate_startup(arm)
+
+    def test_rejects_inconsistent_attach_and_snapshot_states(self):
+        for key, value in (("attached", []), ("probe_snapshot_ok", []),
+                           ("snapshot_ok", False), ("requested", []),
+                           ("failed", ["TCP"]), ("attached", ["ONCPU"])):
+            with self.subTest(key=key, value=value):
+                arm = observed_arm("always-on")
+                row = next(row for row in arm["observations"] if row["phase"] == "idle")
+                row[key] = value
+                with self.assertRaises(report.EvidenceError):
+                    report.validate_observations(arm, arm["phase_boundaries_s"])
+
+    def test_refuses_inactive_load_and_unrecovered_adaptive(self):
+        arm = observed_arm()
+        for row in arm["observations"]:
+            if row["phase"] == "load":
+                row.update(state="NORMAL", requested=[], attached=[], probe_snapshot_ok=[])
+        with self.assertRaises(report.EvidenceError):
+            report.validate_observations(arm, arm["phase_boundaries_s"])
+        arm = observed_arm()
+        for row in arm["observations"]:
+            if row["phase"] == "recovery":
+                probes = sorted(report.PROBES)
+                row.update(state="COOLDOWN", requested=probes, attached=probes,
+                           probe_snapshot_ok=probes)
+        with self.assertRaises(report.EvidenceError):
+            report.validate_observations(arm, arm["phase_boundaries_s"])
+
+    def test_requires_acknowledged_rpc_in_each_phase(self):
+        arm = observed_arm()
+        for row in arm["rpc"]:
+            if row["phase"] == "load":
+                row["success"] = False
+        with self.assertRaises(report.EvidenceError):
+            report.validate_rpc(arm, arm["phase_boundaries_s"])
+
+
 if __name__ == "__main__":
     unittest.main()

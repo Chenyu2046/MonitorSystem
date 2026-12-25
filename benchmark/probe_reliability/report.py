@@ -235,3 +235,117 @@ def sample_rows(arm, protocol, environment, boundaries):
         actual_duration = boundaries[phase][1] - boundaries[phase][0]
         require(coverage >= .7*actual_duration, f"{phase}: insufficient measured coverage")
     return by_phase
+
+
+def expected_probes(mode, state):
+    if mode == "always-on":
+        return PROBES
+    if state == "NORMAL":
+        return frozenset()
+    if state == "SUSPECT":
+        return frozenset({"TCP", "BLOCK_IO"})
+    return PROBES
+
+
+def probe_set(value, where):
+    names = arr(value, where)
+    require(all(isinstance(name, str) and name in PROBES for name in names),
+            f"{where}: unknown or stack probe")
+    require(len(names) == len(set(names)), f"{where}: duplicate probe")
+    return frozenset(names)
+
+
+def validate_startup(arm):
+    startup = obj(get(arm, "startup", "arm"), "arm.startup")
+    require(get(startup, "probe_mode", "startup") == arm["mode"],
+            "Worker startup probe_mode disagrees with planned mode")
+    require(boolean(get(startup, "ebpf_compiled", "startup"), "startup.ebpf_compiled"),
+            "Worker compiled without eBPF")
+    require(not boolean(get(startup, "stack_profiling_enabled", "startup"),
+                        "startup.stack_profiling_enabled"),
+            "stack profiling must be disabled in both comparison arms")
+    intervals = [integer(get(startup, key, "startup"), f"startup.{key}", 1000)
+                 for key in ("normal_interval_ms", "suspect_interval_ms",
+                             "diagnostic_interval_ms")]
+    # Probe mode must be the isolated variable, not changes in sample frequency.
+    require(len(set(intervals)) == 1, "state-dependent Worker sampling cadence")
+    return tuple(intervals)
+
+
+def validate_observations(arm, boundaries):
+    observations = arr(get(arm, "observations", "arm"), "observations")
+    by_phase = {phase: [] for phase in PHASES}
+    previous_time, previous_sequence = -1.0, -1
+    for index, observation in enumerate(observations):
+        where = f"observations[{index}]"
+        obj(observation, where)
+        phase = get(observation, "phase", where)
+        require(phase in PHASES or phase == "shutdown", f"{where}: invalid phase")
+        elapsed = number(get(observation, "elapsed_s", where), f"{where}.elapsed_s")
+        sequence = integer(get(observation, "sample_sequence", where),
+                           f"{where}.sample_sequence")
+        require(elapsed > previous_time and sequence > previous_sequence,
+                f"{where}: nonmonotonic sample timestamp or sequence")
+        previous_time, previous_sequence = elapsed, sequence
+        state = get(observation, "state", where)
+        require(state in STATES, f"{where}: unknown state")
+        requested, attached, failed, snapshot = [
+            probe_set(get(observation, key, where), f"{where}.{key}")
+            for key in ("requested", "attached", "failed", "probe_snapshot_ok")]
+        ready = boolean(get(observation, "ready", where), f"{where}.ready")
+        snapshot_ok = boolean(get(observation, "snapshot_ok", where),
+                              f"{where}.snapshot_ok")
+        require(attached <= requested and snapshot <= attached and
+                failed == requested-attached, f"{where}: contradictory probe status")
+        require(ready == (attached == requested), f"{where}: misleading ready flag")
+        require(snapshot_ok == (snapshot == requested), f"{where}: misleading snapshot flag")
+        if phase == "shutdown":
+            continue
+        start, end = boundaries[phase]
+        require(start-.002 <= elapsed <= end+.002, f"{where}: mislabeled phase")
+        require(requested == expected_probes(arm["mode"], state),
+                f"{where}: wrong probe set for mode/state")
+        by_phase[phase].append(observation)
+        if phase in MEASURED_PHASES:
+            require(ready and snapshot_ok, f"{where}: diagnostic probes unavailable")
+    for phase in MEASURED_PHASES:
+        require(len(by_phase[phase]) >= 2, f"{phase}: insufficient live Worker observations")
+    if arm["mode"] == "adaptive":
+        idle = by_phase["idle"]
+        require(all(row["state"] == "NORMAL" and not row["requested"] for row in idle),
+                "adaptive arm did not have a quiet baseline")
+        load = by_phase["load"]
+        require(any(set(left["attached"]) >= {"TCP", "BLOCK_IO"} and
+                    set(right["attached"]) >= {"TCP", "BLOCK_IO"}
+                    for left, right in zip(load, load[1:])),
+                "load never sustained adaptive probe activation")
+        require(all(row["state"] == "NORMAL" and not row["requested"]
+                    for row in by_phase["recovery"][-2:]),
+                "adaptive probes did not return to NORMAL during recovery")
+    return by_phase
+
+
+def validate_rpc(arm, boundaries):
+    records = arr(get(arm, "rpc", "arm"), "rpc")
+    latest, sequences = -1.0, set()
+    for phase in MEASURED_PHASES:
+        require(any(isinstance(row, dict) and row.get("phase") == phase
+                    and row.get("success") is True for row in records),
+                f"{phase}: no successful live RPC")
+    for index, row in enumerate(records):
+        where = f"rpc[{index}]"
+        obj(row, where)
+        elapsed = number(get(row, "elapsed_s", where), f"{where}.elapsed_s")
+        sequence = integer(get(row, "sample_sequence", where), f"{where}.sample_sequence")
+        phase = get(row, "phase", where)
+        require(phase in PHASES or phase == "shutdown", f"{where}: invalid phase")
+        success = boolean(get(row, "success", where), f"{where}.success")
+        require(elapsed >= latest, f"{where}: nonmonotonic RPC observation time")
+        latest = elapsed
+        if success:
+            require(sequence not in sequences, f"{where}: duplicate successful sequence")
+            sequences.add(sequence)
+        if phase in PHASES:
+            start, end = boundaries[phase]
+            require(start-.002 <= elapsed <= end+.002, f"{where}: mislabeled phase")
+    return len(sequences)
