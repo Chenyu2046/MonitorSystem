@@ -15,6 +15,7 @@
 #include <unordered_map>
 
 #include "monitor/monitor_inter.h"
+#include "monitor/cpu_mmap_snapshot.h"
 #include "monitor_info.pb.h"
 
 namespace monitor {
@@ -49,6 +50,7 @@ struct CpuStatSnapshot {
  */
 struct CpuStatDelta {
   bool counter_reset = false;
+  bool arithmetic_overflow = false;
   std::uint64_t user = 0;
   std::uint64_t system = 0;
   std::uint64_t idle = 0;
@@ -61,7 +63,7 @@ struct CpuStatDelta {
   std::uint64_t busy = 0;
 
   /** @brief 只有非 reset 且本轮总增量非零时才允许生成 protobuf 样本。 */
-  bool IsReportable() const { return !counter_reset && total > 0; }
+  bool IsReportable() const { return !counter_reset && !arithmetic_overflow && total > 0; }
 };
 
 /**

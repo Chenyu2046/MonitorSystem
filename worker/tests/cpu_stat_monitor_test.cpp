@@ -8,6 +8,7 @@
 #include <array>
 #include <cstring>
 #include <string>
+#include <limits>
 
 #include "monitor/cpu_stat_monitor.h"
 #include "monitor/cpu_mmap_snapshot.h"
@@ -70,6 +71,43 @@ void TestCounterResetDoesNotUnderflow() {
   assert(!recovered_delta.counter_reset);
   assert(recovered_delta.IsReportable());
   assert(recovered_delta.total == 100);
+}
+
+void TestCpuDeltaRejectsAggregateOverflow() {
+  CpuStatSnapshot previous;
+  CpuStatSnapshot current;
+  current.user = std::numeric_limits<std::uint64_t>::max();
+  current.system = 1;
+  const auto overflow = ComputeCpuStatDelta(current, previous);
+  assert(!overflow.counter_reset);
+  assert(overflow.arithmetic_overflow);
+  assert(!overflow.IsReportable());
+  assert(overflow.total == 0);
+
+  current.user = std::numeric_limits<std::uint64_t>::max() - 1;
+  const auto boundary = ComputeCpuStatDelta(current, previous);
+  assert(!boundary.arithmetic_overflow);
+  assert(boundary.IsReportable());
+  assert(boundary.total == std::numeric_limits<std::uint64_t>::max());
+  assert(boundary.busy == boundary.total);
+}
+
+void TestCpuBusyExcludesWaitAndIncludesSteal() {
+  CpuStatSnapshot previous;
+  CpuStatSnapshot current;
+  current.user = 10;
+  current.nice = 5;
+  current.system = 5;
+  current.idle = 50;
+  current.io_wait = 20;
+  current.irq = 2;
+  current.soft_irq = 3;
+  current.steal = 5;
+  current.guest = 100;
+  current.guest_nice = 100;
+  const auto delta = ComputeCpuStatDelta(current, previous);
+  assert(delta.IsReportable());
+  assert(delta.total == 100 && delta.busy == 30);
 }
 
 cpu_stat RawCpu(const char* name, std::uint64_t value = 1) {
@@ -163,6 +201,8 @@ int main() {
   TestLargeCountersKeepSmallDeltasExact();
   TestZeroDeltaIsNotReportable();
   TestCounterResetDoesNotUnderflow();
+  TestCpuDeltaRejectsAggregateOverflow();
+  TestCpuBusyExcludesWaitAndIncludesSteal();
   TestCpuNameBoundsAndCapacity();
   TestCpuSnapshotValidationAndBoundedRetry();
   TestFullMmapPrefixAtCapacity();

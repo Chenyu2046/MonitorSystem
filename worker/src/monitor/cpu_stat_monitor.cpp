@@ -4,6 +4,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <limits>
 #include <vector>
 #include <utility>
 
@@ -32,10 +33,20 @@ CpuStatDelta ComputeCpuStatDelta(const CpuStatSnapshot& current,
   delta.irq = current.irq - previous.irq;
   delta.soft_irq = current.soft_irq - previous.soft_irq;
   delta.steal = current.steal - previous.steal;
-  delta.total = delta.user + delta.nice + delta.system + delta.idle +
-                delta.io_wait + delta.irq + delta.soft_irq + delta.steal;
-  delta.busy = delta.user + delta.nice + delta.system + delta.irq +
-               delta.soft_irq + delta.steal;
+  std::uint64_t total = 0;
+  for (const std::uint64_t value :
+       {delta.user, delta.nice, delta.system, delta.idle,
+        delta.io_wait, delta.irq, delta.soft_irq, delta.steal}) {
+    if (value > std::numeric_limits<std::uint64_t>::max() - total) {
+      delta.arithmetic_overflow = true;
+      return delta;
+    }
+    total += value;
+  }
+  delta.total = total;
+  // Both idle and IOWait were included in the checked total, so this
+  // subtraction is safe and the reported busy percentage cannot exceed 100.
+  delta.busy = total - delta.idle - delta.io_wait;
   return delta;
 }
 
