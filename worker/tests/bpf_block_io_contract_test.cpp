@@ -50,10 +50,33 @@ void TestUnknownFlagReadIsNotARead() {
   Check(stats.total_latency_ns == 300 && stats.max_latency_ns == 300,
         "unknown operation contributes to latency denominator");
 }
+void TestPartialCompletionPreservesOriginalIssueWindow() {
+  block_io_stats stats{};
+  const __u64 issue_time_ns = 100;
+  // Kernel invokes the completion hook before subtracting nr_bytes from
+  // remaining size. Partial completion must not close the issue window.
+  if (block_io_completion_is_final(4096, 8192, true))
+    block_io_record_sample(&stats, 300 - issue_time_ns, BLOCK_IO_READ_OP);
+  Check(stats.count == 0, "partial completion cannot count a request");
+
+  if (block_io_completion_is_final(4096, 4096, true))
+    block_io_record_sample(&stats, 700 - issue_time_ns, BLOCK_IO_READ_OP);
+  Check(stats.count == 1 && stats.read_count == 1 &&
+            stats.total_latency_ns == 600,
+        "final completion counts one full issue-to-complete interval");
+
+  Check(!block_io_completion_is_final(0, 4096, true),
+        "zero-byte event with outstanding data is partial");
+  Check(block_io_completion_is_final(0, 0, true),
+        "zero-byte request with no outstanding data is final");
+  Check(block_io_completion_is_final(0, 4096, false),
+        "request without any bio is terminal");
+}
 }  // namespace
 
 int main() {
   TestOnlyExactReadWriteOpsAreClassified();
   TestUnknownFlagReadIsNotARead();
+  TestPartialCompletionPreservesOriginalIssueWindow();
   std::cout << "block I/O BPF accounting contract cases passed\n";
 }

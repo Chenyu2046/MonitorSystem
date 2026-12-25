@@ -64,10 +64,9 @@ int BPF_PROG(trace_block_issue, struct request *request) {
 SEC("tp_btf/block_rq_complete")
 int BPF_PROG(trace_block_complete, struct request *request,
              blk_status_t error, unsigned int nr_bytes) {
-    /* 完成事件闭合 issue 时间窗；error/nr_bytes 当前不参与评分，但保留
-     * hook 参数以匹配内核 tracepoint 签名。 */
+    /* block_rq_complete 可能报告部分完成；只有终结请求才闭合时间窗。
+     * error 不参与读写分类，终结的失败请求仍计入完成数和耗时。 */
     (void)error;
-    (void)nr_bytes;
     if (!request) {
         return 0;
     }
@@ -79,7 +78,20 @@ int BPF_PROG(trace_block_complete, struct request *request,
         return 0;
     }
 
-    const __u64 latency_ns = bpf_ktime_get_ns() - start->timestamp_ns;
+    const __u64 now = bpf_ktime_get_ns();
+    struct bio *bio = 0;
+    __u32 bytes_remaining = 0;
+    // The v6.12 block layer emits this tracepoint before consuming the
+    // completed bytes; see blk_update_request() and blk_rq_bytes():
+    // https://github.com/torvalds/linux/blob/v6.12/block/blk-mq.c
+    // https://github.com/torvalds/linux/blob/v6.12/include/linux/blk-mq.h
+    if (BPF_CORE_READ_INTO(&bio, request, bio) != 0 ||
+        BPF_CORE_READ_INTO(&bytes_remaining, request, __data_len) != 0 ||
+        !block_io_completion_is_final(nr_bytes, bytes_remaining, bio != 0)) {
+        // Keep the issue timestamp for the actual final completion.
+        return 0;
+    }
+    const __u64 latency_ns = now - start->timestamp_ns;
     __u32 zero = 0;
     struct block_io_stats *stats =
         bpf_map_lookup_elem(&block_io_stats_map, &zero);
