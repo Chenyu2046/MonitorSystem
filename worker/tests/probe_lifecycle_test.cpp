@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -331,6 +332,54 @@ void TestLifecycleLogClockAndOrdering() {
   REQUIRE(n == std::size(expected));
 }
 
+void TestRetryRecoveryWithoutPolicyChange() {
+  const auto t = Clock::time_point{} + 100s;
+  auto calls = std::make_shared<Calls>();
+  calls->attach_error[Index(ProbeKind::kTcp)] = -EAGAIN;
+  ProbeController c({}, 49, 5, DiagnosticProbeMode::kAdaptive, true, false,
+                    std::make_unique<FakeBackend>(calls));
+  REQUIRE(!c.Apply(State::kSuspect, ProfileType::kOnCpu, t));
+  DiagnosticSnapshot snapshot;
+  REQUIRE(!c.CollectSnapshot(&snapshot));
+  REQUIRE(snapshot.tcp.empty() && snapshot.block_io.size() == 1);
+  calls->attach_error[Index(ProbeKind::kTcp)] = 0;
+  REQUIRE(!c.Apply(State::kSuspect, ProfileType::kOnCpu, t + 4999ms));
+  REQUIRE(c.Apply(State::kSuspect, ProfileType::kOnCpu, t + 5s));
+  REQUIRE(c.Status(ProbeKind::kTcp).attached);
+  REQUIRE(c.Status(ProbeKind::kTcp).retry_count == 0);
+  REQUIRE(c.Status(ProbeKind::kTcp).last_error == 0);
+  REQUIRE(c.Status(ProbeKind::kTcp).next_retry_at == Clock::time_point::min());
+  REQUIRE(!c.Status(ProbeKind::kTcp).snapshot_ok);  // pending first read
+  REQUIRE(calls->attach[Index(ProbeKind::kBlockIo)] == 1);
+  REQUIRE(c.CollectSnapshot(&snapshot));
+  REQUIRE(snapshot.tcp.size() == 1);
+}
+
+void TestNativeMissingObjects() {
+  const auto t = Clock::time_point{} + 100s;
+  // Failing before program load does not require BPF capabilities.
+  // Never create the directory; verify failure precondition explicitly.
+  const std::string absent = "/kernscope-tests-intentionally-absent-probe-objects";
+  REQUIRE(!std::filesystem::exists(absent));
+  ProbeController c(absent);
+  REQUIRE(c.Apply(State::kNormal, ProfileType::kOnCpu, t));
+  REQUIRE(!c.Apply(State::kSuspect, ProfileType::kOnCpu, t + 1s));
+  const auto& status = c.Status(ProbeKind::kTcp);
+  REQUIRE(status.requested && !status.available && !status.attached);
+#ifdef ENABLE_EBPF
+  REQUIRE(status.last_error == -ENOENT);
+  REQUIRE(status.retry_count == 1);
+#else
+  REQUIRE(status.last_error == -ENOTSUP);
+  REQUIRE(status.retry_count == 0);
+#endif
+  DiagnosticSnapshot snapshot;
+  REQUIRE(!c.CollectSnapshot(&snapshot));
+  REQUIRE(!status.snapshot_ok && status.snapshot_error == status.last_error);
+  c.Reset();
+  REQUIRE(!status.requested && !status.attached && status.last_error == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -341,5 +390,7 @@ int main() {
   TestSnapshotFailureAtomicity();
   TestUnavailableBackend();
   TestLifecycleLogClockAndOrdering();
-  std::cout << "PASS deterministic probe reconciliation tests (fake backend, no kernel measurements)\n";
+  TestRetryRecoveryWithoutPolicyChange();
+  TestNativeMissingObjects();
+  std::cout << "PASS deterministic probe reconciliation and native error-path tests (no live kernel measurements)\n";
 }
