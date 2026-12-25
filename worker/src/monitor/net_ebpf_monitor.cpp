@@ -15,6 +15,8 @@
 #include <unistd.h>
 
 #include <cstring>
+#include <cstdlib>
+#include <utility>
 #include <algorithm>
 #include <fstream>
 #include <iostream>
@@ -55,210 +57,205 @@ static std::vector<uint32_t> GetAllIfIndexes() {
   return indexes;
 }
 
-// 创建指定网卡的 clsact qdisc，为 TC ingress/egress 挂载提供容器。
-static int tc_qdisc_create_clsact(int ifindex) {
-  // 使用 system 调用 tc 命令创建 clsact qdisc
-  // 这是最简单可靠的方式
-  char cmd[256];
-  snprintf(
-      cmd, sizeof(cmd),
-      "tc qdisc add dev $(cat /sys/class/net/*/ifindex | "
-      "while read idx; do [ \"$idx\" = \"%d\" ] && "
-      "basename $(dirname $(grep -l $idx /sys/class/net/*/ifindex)); done) "
-      "clsact 2>/dev/null || true",
-      ifindex);
+namespace {
 
-  // 更简单的方式：通过 ifindex 获取设备名
-  char ifname[IF_NAMESIZE];
-  if (if_indextoname(ifindex, ifname) == nullptr) {
-    return -1;
-  }
-
-  snprintf(cmd, sizeof(cmd),
-           "tc qdisc add dev %s clsact 2>/dev/null || "
-           "tc qdisc show dev %s clsact >/dev/null 2>&1",
-           ifname, ifname);
-  return system(cmd);
+bool TcDiagnosticLogEnabled() {
+  const char* value = std::getenv("KERNSCOPE_DIAGNOSTIC_LOG");
+  return value && std::strcmp(value, "1") == 0;
 }
 
-static int tc_qdisc_delete_clsact(int ifindex) {
-  char ifname[IF_NAMESIZE];
-  if (if_indextoname(ifindex, ifname) == nullptr) {
-    return -1;
+void LogTcCleanup(std::size_t remaining, const char* status) {
+  const auto monotonic_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  std::ostringstream line;
+  line << "[KernScopeTcCleanup] monotonic_ns=" << monotonic_ns
+       << " remaining=" << remaining << " status=" << status << '\n';
+  // Failures are important even if experimental diagnostics are disabled.
+  std::cerr << line.str() << std::flush;
+}
+
+enum bpf_tc_attach_point AttachPoint(detail::TcDirection direction) {
+  return direction == detail::TcDirection::kIngress ? BPF_TC_INGRESS
+                                                     : BPF_TC_EGRESS;
+}
+
+// libbpf 1.5.0 fills handle/priority/prog_id in bpf_tc_attach's opts using
+// netlink echo. bpf_tc_detach and bpf_tc_query require a nonzero handle and
+// priority; hook_destroy flushes a whole direction or deletes the qdisc.
+// https://github.com/libbpf/libbpf/blob/v1.5.0/src/netlink.c
+struct LibbpfTcOps {
+  int CreateHook(std::uint32_t ifindex) const {
+    LIBBPF_OPTS(bpf_tc_hook, hook, .ifindex = static_cast<int>(ifindex),
+                .attach_point = BPF_TC_INGRESS);
+    return bpf_tc_hook_create(&hook);
   }
 
-  char cmd[256];
-  snprintf(cmd, sizeof(cmd), "tc qdisc del dev %s clsact 2>/dev/null", ifname);
-  return system(cmd);
-}
+  int Attach(int prog_fd, detail::TcFilterRecord* record) const {
+    LIBBPF_OPTS(bpf_tc_hook, hook,
+                .ifindex = static_cast<int>(record->ifindex),
+                .attach_point = AttachPoint(record->direction));
+    // Verify the netlink echo against the loaded program's actual ID.
+    struct bpf_prog_info info {};
+    __u32 info_len = sizeof(info);
+    const int info_err = bpf_prog_get_info_by_fd(prog_fd, &info, &info_len);
+    if (info_err != 0 || info.id == 0) {
+      return info_err != 0 ? info_err : -EIO;
+    }
+
+    // Auto-select an unused tuple and never replace an existing TC filter.
+    LIBBPF_OPTS(bpf_tc_opts, opts, .prog_fd = prog_fd);
+    const int err = bpf_tc_attach(&hook, &opts);
+    if (opts.prog_id == info.id && opts.handle != 0 && opts.priority != 0) {
+      record->handle = opts.handle;
+      record->priority = opts.priority;
+      record->program_id = opts.prog_id;
+    }
+    if (!record->HasIdentity() && (err == 0 || err == -ENOENT)) {
+      // An incomplete echo does not give us a safe tuple to detach; treat
+      // the arm as unresolved rather than risk deleting a foreign filter.
+      LogTcCleanup(1, "uncertain");
+      return err != 0 ? err : -EIO;
+    }
+    return err;
+  }
+
+  int Query(const detail::TcFilterRecord& record,
+            std::uint32_t* current_program_id) const {
+    LIBBPF_OPTS(bpf_tc_hook, hook,
+                .ifindex = static_cast<int>(record.ifindex),
+                .attach_point = AttachPoint(record.direction));
+    LIBBPF_OPTS(bpf_tc_opts, opts, .handle = record.handle,
+                .priority = record.priority);
+    const int err = bpf_tc_query(&hook, &opts);
+    if (err == 0) {
+      if (opts.handle != record.handle || opts.priority != record.priority ||
+          opts.prog_id == 0) {
+        return -EIO;
+      }
+      *current_program_id = opts.prog_id;
+    }
+    return err;
+  }
+
+  int Detach(const detail::TcFilterRecord& record) const {
+    LIBBPF_OPTS(bpf_tc_hook, hook,
+                .ifindex = static_cast<int>(record.ifindex),
+                .attach_point = AttachPoint(record.direction));
+    // Do not pass prog_fd/prog_id/flags to bpf_tc_detach: libbpf rejects them.
+    LIBBPF_OPTS(bpf_tc_opts, opts, .handle = record.handle,
+                .priority = record.priority);
+    return bpf_tc_detach(&hook, &opts);
+  }
+};
+
+}  // namespace
 
 NetEbpfMonitor::NetEbpfMonitor() {
   last_update_ = std::chrono::steady_clock::now();
 }
 
-NetEbpfMonitor::~NetEbpfMonitor() { CleanupEbpf(); }
+NetEbpfMonitor::~NetEbpfMonitor() {
+  if (!CleanupEbpf() && skel_) {
+    // Destructor is the last retry. Report the unresolved filter cleanup
+    // above; free userspace state even when a kernel filter could remain.
+    net_stats_bpf__destroy(skel_);
+    skel_ = nullptr;
+  }
+}
 
 bool NetEbpfMonitor::InitEbpf() {
-  struct net_stats_bpf* skel = nullptr;
-  int err;
-
-  // 先打开 skeleton，再加载程序和 map；任一步失败都使该 source 不可用。
-  skel = net_stats_bpf__open();
-  if (!skel) {
+  // Store the skeleton immediately. Init() handles every failure through
+  // the same cleanup path, keeping program fds alive while rolling back.
+  skel_ = net_stats_bpf__open();
+  if (!skel_) {
     std::cerr << "Failed to open BPF skeleton" << std::endl;
     return false;
   }
 
-  err = net_stats_bpf__load(skel);
-  if (err) {
-    std::cerr << "Failed to load BPF program: " << strerror(-err) << std::endl;
-    net_stats_bpf__destroy(skel);
+  const int load_err = net_stats_bpf__load(skel_);
+  if (load_err) {
+    std::cerr << "Failed to load BPF program: " << strerror(-load_err)
+              << std::endl;
     return false;
   }
 
-  // 保存 Per-CPU 网卡计数 map 的 fd，后续按 ifindex 读取。
-  map_fd_ = bpf_map__fd(skel->maps.net_stats_map);
+  map_fd_ = bpf_map__fd(skel_->maps.net_stats_map);
   if (map_fd_ < 0) {
     std::cerr << "Failed to get map fd" << std::endl;
-    net_stats_bpf__destroy(skel);
     return false;
   }
-
   const int possible_cpus = libbpf_num_possible_cpus();
   if (possible_cpus <= 0) {
     std::cerr << "Failed to determine possible CPU count" << std::endl;
-    net_stats_bpf__destroy(skel);
-    map_fd_ = -1;
     return false;
   }
   per_cpu_stats_.resize(static_cast<size_t>(possible_cpus));
 
-  if (bpf_map__max_entries(skel->maps.net_stats_map) < 1 ||
-      bpf_map__max_entries(skel->maps.net_stats_map) < 64) {
-    net_stats_bpf__destroy(skel);
-    map_fd_ = -1;
+  if (bpf_map__max_entries(skel_->maps.net_stats_map) < 64) {
     return false;
   }
 
-  // 为每个非 loopback 网卡创建 clsact，并分别挂载 ingress/egress 程序。
   auto ifindexes = GetAllIfIndexes();
   if (ifindexes.size() > 64 || ifindexes.empty()) {
-    net_stats_bpf__destroy(skel);
-    map_fd_ = -1;
     return false;
   }
-  int ingress_fd = bpf_program__fd(skel->progs.tc_ingress);
-  int egress_fd = bpf_program__fd(skel->progs.tc_egress);
-
-  for (uint32_t ifindex : ifindexes) {
-    char ifname[IF_NAMESIZE];
-    if (if_indextoname(ifindex, ifname) == nullptr) {
-      net_stats_bpf__destroy(skel);
-      map_fd_ = -1;
-      CleanupEbpf();
-      return false;
-    }
-
-    // 跳过 loopback
-    if (strcmp(ifname, "lo") == 0) continue;
-
-    // 创建 clsact qdisc；任一接口失败都不能留下部分 coverage。
-    if (tc_qdisc_create_clsact(ifindex) != 0) {
-      net_stats_bpf__destroy(skel);
-      map_fd_ = -1;
-      CleanupEbpf();
-      return false;
-    }
-
-    // 使用 libbpf 的 TC attach API
-    LIBBPF_OPTS(bpf_tc_hook, hook, .ifindex = static_cast<int>(ifindex),
-                .attach_point = BPF_TC_INGRESS, );
-
-    // 创建 hook
-    err = bpf_tc_hook_create(&hook);
-    if (err && err != -EEXIST) {
-      std::cerr << "Failed to create TC hook for " << ifname << ": "
-                << strerror(-err) << std::endl;
-      net_stats_bpf__destroy(skel);
-      map_fd_ = -1;
-      CleanupEbpf();
-      return false;
-    }
-
-    // 附加 ingress 程序
-    LIBBPF_OPTS(bpf_tc_opts, opts_in, .prog_fd = ingress_fd, );
-    err = bpf_tc_attach(&hook, &opts_in);
-    if (err) {
-      std::cerr << "Failed to attach TC ingress for " << ifname << ": "
-                << strerror(-err) << std::endl;
-      net_stats_bpf__destroy(skel);
-      map_fd_ = -1;
-      CleanupEbpf();
-      return false;
-    }
-    // 从 ingress 成功开始就登记当前接口，确保后续 egress 失败时清理
-    // 不会遗留半挂载的 ingress hook。
-    attached_ifindexes_.push_back(ifindex);
-
-    // 附加 egress 程序
-    hook.attach_point = BPF_TC_EGRESS;
-    LIBBPF_OPTS(bpf_tc_opts, opts_eg, .prog_fd = egress_fd, );
-    err = bpf_tc_attach(&hook, &opts_eg);
-    if (err) {
-      std::cerr << "Failed to attach TC egress for " << ifname << ": "
-                << strerror(-err) << std::endl;
-      net_stats_bpf__destroy(skel);
-      map_fd_ = -1;
-      CleanupEbpf();
-      return false;
-    }
-    interface_set_.push_back(ifindex);
-  }
-
-  // 将 skeleton 交给成员管理，CleanupEbpf 负责统一销毁。
-  bpf_obj_ = reinterpret_cast<struct bpf_object*>(skel);
-
-  if (attached_ifindexes_.size() != ifindexes.size()) {
-    std::cerr << "No interfaces attached" << std::endl;
-    net_stats_bpf__destroy(skel);
-    bpf_obj_ = nullptr;
+  const int ingress_fd = bpf_program__fd(skel_->progs.tc_ingress);
+  const int egress_fd = bpf_program__fd(skel_->progs.tc_egress);
+  if (ingress_fd < 0 || egress_fd < 0) {
     return false;
   }
 
+  // No shell or interface-name interpolation: libbpf creates/reuses clsact
+  // by ifindex and owns just the filters selected for this instance.
+  LibbpfTcOps ops;
+  const int attach_err =
+      tc_filters_.AttachAll(ifindexes, ingress_fd, egress_fd, ops);
+  if (attach_err != 0) {
+    std::cerr << "Failed to attach all TC filters: " << strerror(-attach_err)
+              << std::endl;
+    return false;
+  }
+  // Publish interface coverage only after every ingress/egress succeeded.
+  interface_set_ = std::move(ifindexes);
   std::cout << "NetEbpfMonitor: eBPF TC hook loaded successfully" << std::endl;
   return true;
 }
 
 bool NetEbpfMonitor::Init() {
+  if (loaded_) return true;
+  // Retry any prior incomplete cleanup before attempting another attachment.
+  if (!CleanupEbpf()) return false;
   loaded_ = InitEbpf();
+  if (!loaded_) CleanupEbpf();
   return loaded_;
 }
 
-void NetEbpfMonitor::CleanupEbpf() {
-  // 分离 TC hook
-  for (uint32_t ifindex : attached_ifindexes_) {
-    LIBBPF_OPTS(bpf_tc_hook, hook, .ifindex = static_cast<int>(ifindex),
-                .attach_point = BPF_TC_INGRESS, );
-
-    LIBBPF_OPTS(bpf_tc_opts, opts);
-    bpf_tc_detach(&hook, &opts);
-
-    hook.attach_point = BPF_TC_EGRESS;
-    bpf_tc_detach(&hook, &opts);
-
-    // 可选：删除 clsact qdisc
-    // tc_qdisc_delete_clsact(ifindex);
-  }
-  attached_ifindexes_.clear();
-  interface_set_.clear();
-
-  if (bpf_obj_) {
-    net_stats_bpf__destroy(reinterpret_cast<struct net_stats_bpf*>(bpf_obj_));
-    bpf_obj_ = nullptr;
-  }
-  map_fd_ = -1;
+bool NetEbpfMonitor::CleanupEbpf() {
+  const bool had_session = skel_ != nullptr || !tc_filters_.Empty();
   loaded_ = false;
+  map_fd_ = -1;
+  interface_set_.clear();
+  cache_.clear();
+  ifname_cache_.clear();
   per_cpu_stats_.clear();
+
+  // Neither delete clsact nor flush all ingress/egress filters, including
+  // when this process was the one to create clsact. Other managers may use it.
+  LibbpfTcOps ops;
+  if (!tc_filters_.DetachAll(ops)) {
+    LogTcCleanup(tc_filters_.Size(), "unresolved");
+    // Keep the skeleton/program IDs alive until we can recheck ownership.
+    return false;
+  }
+
+  if (skel_) {
+    net_stats_bpf__destroy(skel_);
+    skel_ = nullptr;
+  }
+  if (had_session && TcDiagnosticLogEnabled()) {
+    LogTcCleanup(0, "clean");
+  }
+  return true;
 }
 
 static bool ReadErrorCounters(const std::string& ifname, uint64_t* err_in,

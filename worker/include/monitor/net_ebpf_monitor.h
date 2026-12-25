@@ -15,15 +15,16 @@
 #include <vector>
 
 #include "monitor/monitor_inter.h"
+#include "monitor/detail/tc_filter_registry.h"
 
-struct bpf_object;
+struct net_stats_bpf;
 
 namespace monitor {
 
 /**
  * 基于 eBPF 的网络流量监控器。
  *
- * 使用 eBPF tracepoint 挂载到内核网络路径，
+ * 使用 TC ingress/egress eBPF 程序挂载到内核网络路径，
  * 实时统计每个网卡的收发流量。
  */
 class NetEbpfMonitor : public MonitorInter {
@@ -46,8 +47,8 @@ class NetEbpfMonitor : public MonitorInter {
   /** 打开 skeleton、读取 map，并为可用网卡附加 ingress/egress TC hook。 */
   bool InitEbpf();
 
-  /** 分离已挂载的 TC hook，并销毁 skeleton。 */
-  void CleanupEbpf();
+  /** 仅分离本实例持有的 TC filters；失败时保留记录和 skeleton 供重试。 */
+  bool CleanupEbpf();
 
   /** 根据 ifindex 获取网卡名称，优先使用用户态缓存。 */
   std::string GetIfName(uint32_t ifindex);
@@ -73,11 +74,11 @@ class NetEbpfMonitor : public MonitorInter {
 
   std::unordered_map<uint32_t, NetStatCache> cache_;        // key: ifindex
   std::unordered_map<uint32_t, std::string> ifname_cache_;  // ifindex -> name
-  std::vector<uint32_t> attached_ifindexes_;  // 已附加 TC hook 的网卡
+  detail::TcFilterRegistry tc_filters_;  // 每个已挂载方向的完整所有权记录
   std::vector<uint32_t> interface_set_;
   std::vector<NetStats> per_cpu_stats_;
 
-  struct bpf_object* bpf_obj_ = nullptr;
+  struct net_stats_bpf* skel_ = nullptr;
   int map_fd_ = -1;
   bool loaded_ = false;
   int consecutive_read_failures_ = 0;
