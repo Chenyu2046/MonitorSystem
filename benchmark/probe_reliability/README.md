@@ -84,3 +84,38 @@ probe attachment fraction, and the observed load CPU exposure. It independently
 reconciles process counter units and checks that the measured CPU children match
 the preregistered CPU assignment. The Markdown and JSON report never transform
 a preflight failure or missing diagnostic capability into a savings estimate.
+
+## Export for paper and peer verification
+
+Optional [host CPU context](HOST_CONTEXT.md) is derived independently from
+visible `/proc/stat` counters and cgroup quota information. It supplements
+Worker process CPU/RSS without attributing other process or whole-host CPU
+activity to the BPF probes themselves.
+
+Export only verified matched numeric rows, retaining the complete attempted-arm
+status table separately. The CSV uses explicit units, preserves raw negative
+deltas, and emits header-only numeric tables for an invalid or preflight-only
+study:
+
+```sh
+python3 benchmark/probe_reliability/export_tables.py /tmp/kernscope-probe-study/result.json \
+  --out /tmp/kernscope-probe-tables
+```
+
+For an auditable and portable delivery, freeze the raw bytes, regenerate JSON,
+Markdown and CSVs, and compute the unsigned SHA-256 manifest. Use a new output
+directory every time:
+
+```sh
+python3 benchmark/probe_reliability/evidence_bundle.py create \
+  /tmp/kernscope-probe-study/result.json --out /tmp/kernscope-probe-bundle
+python3 benchmark/probe_reliability/evidence_bundle.py check /tmp/kernscope-probe-bundle
+```
+
+Checking the bundle verifies file hashes and independently reproduces every
+derived report/table from raw evidence using the recorded verifier source.
+The integrity manifest does not authenticate the source or certify that a
+kernel attachment happened. Exit `2` still means the experiment has
+insufficient valid pairs, even when a blocked preflight bundle's file hashes
+and reproduction checks are all intact. Do not fill the missing numeric cells
+in a thesis or résumé from assumptions.
