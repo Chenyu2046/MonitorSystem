@@ -20,6 +20,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <iostream>
+#include <locale>
 #include <random>
 #include <sstream>
 #include <utility>
@@ -67,6 +68,23 @@ bool IsMetricsLogEnabled() {
 bool IsDiagnosticLogEnabled() {
   const char* value = std::getenv("KERNSCOPE_DIAGNOSTIC_LOG");
   return value && std::string(value) == "1";
+}
+
+// Experiment windows are measured with the monotonic clock, not wall time.
+// On Linux this uses the same CLOCK_MONOTONIC domain as the benchmark runner.
+std::int64_t MonotonicNanoseconds() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+void EmitExperimentRecord(std::string record) {
+  static std::mutex log_mutex;
+  std::lock_guard<std::mutex> lock(log_mutex);
+  // Collection and sender threads each write one complete record. The records
+  // intentionally contain no host name, address, credentials or task IDs.
+  record += '\n';
+  std::cout << record << std::flush;
 }
 
 std::string GenerateSampleSessionId() {
@@ -405,6 +423,23 @@ bool MonitorPusher::Start() {
     std::cerr << "MetricCollector initialization failed" << std::endl;
     return false;
   }
+  if (diagnostic_log_enabled_) {
+    std::ostringstream line;
+    line.imbue(std::locale::classic());
+    line << "[KernScopeExperiment] schema_version=1"
+         << " probe_mode="
+         << diagnostics::DiagnosticProbeModeName(observability_config_.probe_mode)
+         << " stack_profiling_enabled="
+         << observability_config_.stack_profiling_enabled
+         << " normal_interval_ms=" << observability_config_.normal_interval_ms
+         << " suspect_interval_ms=" << observability_config_.suspect_interval_ms
+         << " diagnostic_interval_ms=" << observability_config_.diagnostic_interval_ms
+         << " profiling_duration_sec=" << observability_config_.profiling_duration_sec
+         << " profiling_sample_hz=" << observability_config_.profiling_sample_hz
+         << " cooldown_sec=" << observability_config_.cooldown_sec
+         << " ebpf_compiled=" << kEbpfCompiled;
+    EmitExperimentRecord(line.str());
+  }
   // 先打开队列，再启动消费者，保证采集线程创建后可以立即入队。
   send_queue_.Open();
   sender_thread_ =
@@ -497,31 +532,63 @@ bool MonitorPusher::PushOnce() {
   const bool probes_ready =
       probe_controller_.Apply(state, SelectProfileType(anomaly));
   const auto probe_apply_us = perf::ElapsedUs(probe_apply_start);
+  // ---------- 5. 读取本轮 eBPF/profiling 诊断快照 ----------
+  diagnostics::DiagnosticSnapshot diagnostic_snapshot;
+  const auto probe_snapshot_start = std::chrono::steady_clock::now();
+  const bool snapshot_ok = probe_controller_.CollectSnapshot(&diagnostic_snapshot);
+  const auto probe_snapshot_us = perf::ElapsedUs(probe_snapshot_start);
+  // Emit after map reads. A successful attachment is not proof of a successful
+  // snapshot, and neither implies there were events during this window.
   if (diagnostic_log_enabled_) {
     const auto timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                   std::chrono::system_clock::now().time_since_epoch())
                                   .count();
-    std::cout << "[KernScope] timestamp_ms=" << timestamp_ms
-              << " state=" << StateName(state) << " active_probes=";
+    std::ostringstream line;
+    line.imbue(std::locale::classic());
+    line << "[KernScope] timestamp_ms=" << timestamp_ms
+         << " state=" << StateName(state) << " active_probes=";
+    constexpr diagnostics::ProbeKind kinds[] = {
+        diagnostics::ProbeKind::kTcp, diagnostics::ProbeKind::kBlockIo,
+        diagnostics::ProbeKind::kScheduler, diagnostics::ProbeKind::kOnCpuProfile,
+        diagnostics::ProbeKind::kOffCpuProfile};
     bool first = true;
-    for (const auto kind : {diagnostics::ProbeKind::kTcp,
-                            diagnostics::ProbeKind::kBlockIo,
-                            diagnostics::ProbeKind::kScheduler,
-                            diagnostics::ProbeKind::kOnCpuProfile,
-                            diagnostics::ProbeKind::kOffCpuProfile}) {
+    for (const auto kind : kinds) {
       const auto& status = probe_controller_.Status(kind);
       if (!status.requested) continue;
-      if (!first) std::cout << ",";
-      std::cout << ProbeName(kind) << (status.attached ? ":attached" : ":failed");
+      if (!first) line << ",";
+      line << ProbeName(kind) << (status.attached ? ":attached" : ":failed");
       first = false;
     }
-    std::cout << " probes_ready=" << probes_ready << std::endl;
+    line << " probes_ready=" << probes_ready
+         << " sample_timestamp_ms=" << sample_timestamp_ms
+         << " sample_sequence=" << info.sample_sequence()
+         << " state_before=" << StateName(state_before)
+         << " monotonic_ns=" << MonotonicNanoseconds()
+         << " snapshot_ok=" << snapshot_ok
+         << " anomaly_score=" << anomaly.overall_score
+         << " local_anomaly_score=" << local_anomaly.overall_score
+         << " interval_ms=" << state_machine_.CurrentIntervalMs()
+         << " probe_apply_us=" << probe_apply_us
+         << " probe_snapshot_us=" << probe_snapshot_us;
+    for (const auto kind : kinds) {
+      const auto& status = probe_controller_.Status(kind);
+      const char* name = ProbeName(kind);
+      line << " " << name << "_requested=" << status.requested
+           << " " << name << "_attached=" << status.attached
+           << " " << name << "_available=" << status.available
+           << " " << name << "_snapshot_ok=" << status.snapshot_ok
+           << " " << name << "_attach_error=" << status.last_error
+           << " " << name << "_snapshot_error=" << status.snapshot_error
+           << " " << name << "_retry_count=" << status.retry_count;
+    }
+    // Counts describe record/vector sizes, not event-rate or completeness.
+    line << " TCP_records=" << diagnostic_snapshot.tcp.size()
+         << " BLOCK_IO_records=" << diagnostic_snapshot.block_io.size()
+         << " SCHEDULER_records=" << diagnostic_snapshot.scheduler.size()
+         << " ONCPU_records=" << diagnostic_snapshot.profiling.on_cpu.size()
+         << " OFFCPU_records=" << diagnostic_snapshot.profiling.off_cpu.size();
+    EmitExperimentRecord(line.str());
   }
-  // ---------- 5. 读取本轮 eBPF/profiling 诊断快照 ----------
-  diagnostics::DiagnosticSnapshot diagnostic_snapshot;
-  const auto probe_snapshot_start = std::chrono::steady_clock::now();
-  probe_controller_.CollectSnapshot(&diagnostic_snapshot);
-  const auto probe_snapshot_us = perf::ElapsedUs(probe_snapshot_start);
   // ---------- 6. 将诊断结果填入 protobuf ----------
   const auto proto_build_start = std::chrono::steady_clock::now();
   FillDiagnosticProto(anomaly, state, diagnostic_snapshot,
