@@ -11,6 +11,7 @@
 #include "rpc/monitor_pusher.h"
 
 #include "canonical_host_key.h"
+#include "diagnostics/probe_experiment_log.h"
 #include "perf/perf_log.h"
 
 #include <algorithm>
@@ -76,15 +77,6 @@ std::int64_t MonotonicNanoseconds() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
-}
-
-void EmitExperimentRecord(std::string record) {
-  static std::mutex log_mutex;
-  std::lock_guard<std::mutex> lock(log_mutex);
-  // Collection and sender threads each write one complete record. The records
-  // intentionally contain no host name, address, credentials or task IDs.
-  record += '\n';
-  std::cout << record << std::flush;
 }
 
 std::string GenerateSampleSessionId() {
@@ -438,7 +430,7 @@ bool MonitorPusher::Start() {
          << " profiling_sample_hz=" << observability_config_.profiling_sample_hz
          << " cooldown_sec=" << observability_config_.cooldown_sec
          << " ebpf_compiled=" << kEbpfCompiled;
-    EmitExperimentRecord(line.str());
+    diagnostics::WriteProbeExperimentRecord(line.str());
   }
   // 先打开队列，再启动消费者，保证采集线程创建后可以立即入队。
   send_queue_.Open();
@@ -592,7 +584,7 @@ bool MonitorPusher::PushOnce() {
          << " SCHEDULER_records=" << diagnostic_snapshot.scheduler.size()
          << " ONCPU_records=" << diagnostic_snapshot.profiling.on_cpu.size()
          << " OFFCPU_records=" << diagnostic_snapshot.profiling.off_cpu.size();
-    EmitExperimentRecord(line.str());
+    diagnostics::WriteProbeExperimentRecord(line.str());
   }
   // ---------- 6. 将诊断结果填入 protobuf ----------
   const auto proto_build_start = std::chrono::steady_clock::now();
@@ -833,7 +825,7 @@ bool MonitorPusher::SendWithRetry(const monitor::proto::MonitorInfo& info) {
            << " grpc_code=" << static_cast<int>(final_code)
            << " retry_count=" << retry_count
            << " rpc_total_us=" << total_us;
-      EmitExperimentRecord(line.str());
+      diagnostics::WriteProbeExperimentRecord(line.str());
     }
     // A terminal success is the RPC acknowledgement, not MySQL persistence.
     // Cancellation during shutdown is not evidence of a traffic failure.

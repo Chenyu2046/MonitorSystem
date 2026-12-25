@@ -12,12 +12,15 @@
 #include <fstream>
 #include <string>
 #include <set>
+#include <sstream>
+#include <thread>
 #include <utility>
 
 #include "diagnostics/anomaly_detector.h"
 #include "diagnostics/observability_config.h"
 #include "diagnostics/observability_state.h"
 #include "diagnostics/probe_controller.h"
+#include "diagnostics/probe_experiment_log.h"
 #include "diagnostics/remote_health_feedback.h"
 #include "diagnostics/profile_session.h"
 #include "diagnostics/symbolizer.h"
@@ -302,6 +305,43 @@ void TestAlwaysOnProbeBaseline() {
   assert(always_on.DesiredProbes() == diagnostic_probes);
 }
 
+// Validate the shared writer without requiring a live probe or fabricating
+// experiment measurements. Three producers mimic sample, lifecycle and RPC logs.
+void TestConcurrentExperimentRecords() {
+  std::ostringstream capture;
+  auto* original = std::cout.rdbuf(capture.rdbuf());
+  const auto writer = [](const std::string& source) {
+    for (int i = 0; i < 50; ++i) {
+      monitor::diagnostics::WriteProbeExperimentRecord(
+          source + " sequence=" + std::to_string(i));
+    }
+  };
+  std::thread sample(writer, "[sample]");
+  std::thread lifecycle(writer, "[lifecycle]");
+  std::thread rpc(writer, "[rpc]");
+  sample.join();
+  lifecycle.join();
+  rpc.join();
+  std::cout.rdbuf(original);
+
+  std::set<std::string> records;
+  std::size_t count = 0;
+  std::string line;
+  std::istringstream input(capture.str());
+  while (std::getline(input, line)) {
+    ++count;
+    records.insert(line);
+  }
+  assert(count == 150);
+  assert(records.size() == count);
+  for (const auto* source : {"[sample]", "[lifecycle]", "[rpc]"}) {
+    for (int i = 0; i < 50; ++i) {
+      assert(records.count(std::string(source) + " sequence=" +
+                           std::to_string(i)) == 1);
+    }
+  }
+}
+
 /** @brief 验证 profiling session start/expire/close 幂等行为。 */
 void TestProfileSession() {
   bool detached = false;
@@ -499,6 +539,7 @@ int main() {
   TestRecoveryHysteresis();
   TestProbeController();
   TestAlwaysOnProbeBaseline();
+  TestConcurrentExperimentRecords();
   TestProfileSession();
   TestSymbolizerFallback();
   TestProfileStackFrames();
