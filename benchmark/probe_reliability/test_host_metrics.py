@@ -51,6 +51,16 @@ class HostMetricTests(unittest.TestCase):
         with self.assertRaisesRegex(HostUnavailable, "cpu_stat_counter_decreased"):
             delta(a, b, 100)
 
+    def test_nonfinite_or_out_of_kernel_range_is_rejected(self):
+        values = [10]*10
+        for timestamp in (float("nan"), float("inf"), 2**1000, -1):
+            with self.subTest(timestamp=timestamp), self.assertRaisesRegex(HostUnavailable, "invalid_monotonic_timestamp"):
+                parse_stat(text(values, [(0, values)]), timestamp)
+        bad = values.copy()
+        bad[0] = 2**64
+        with self.assertRaisesRegex(HostUnavailable, "invalid_cpu_stat_counter"):
+            parse_stat(text(bad, [(0, values)]), 1)
+
     def test_no_capacity_and_nonpositive_window(self):
         values = [10]*10
         a = parse_stat(text(values, [(0, values)]), 10)

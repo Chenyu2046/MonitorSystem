@@ -11,6 +11,8 @@ FIELDS = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal",
 CAPACITY_FIELDS = FIELDS[:8]
 BUSY_FIELDS = ("user", "nice", "system", "irq", "softirq")
 CPU_ROW = re.compile(r"cpu([0-9]+)?\Z")
+MAX_KERNEL_COUNTER = (1 << 64) - 1
+MAX_MONOTONIC_NS = (1 << 63) - 1
 
 
 class HostUnavailable(ValueError):
@@ -31,7 +33,7 @@ def parse_stat(raw, timestamp_ns):
     the aggregate could hide. Cumulative guest counters are subsets of user
     and nice respectively; they must never be added to total capacity again.
     """
-    if type(timestamp_ns) is not int or timestamp_ns < 0:
+    if type(timestamp_ns) is not int or not 0 <= timestamp_ns <= MAX_MONOTONIC_NS:
         raise HostUnavailable("invalid_monotonic_timestamp")
     aggregate = None
     per_cpu = {}
@@ -46,7 +48,7 @@ def parse_stat(raw, timestamp_ns):
             ticks = tuple(int(token) for token in items[1:])
         except ValueError:
             raise HostUnavailable("invalid_cpu_stat_counter") from None
-        if any(tick < 0 for tick in ticks) or ticks[8] > ticks[0] or ticks[9] > ticks[1]:
+        if any(not 0 <= tick <= MAX_KERNEL_COUNTER for tick in ticks) or ticks[8] > ticks[0] or ticks[9] > ticks[1]:
             raise HostUnavailable("invalid_cpu_stat_counter")
         if match[1] is None:
             if aggregate is not None:
@@ -77,6 +79,8 @@ def snapshot(path=Path("/proc/stat"), clock=time.monotonic_ns):
 def counter_delta(before, after):
     if len(before) != len(FIELDS) or len(after) != len(FIELDS):
         raise HostUnavailable("unsupported_cpu_stat_layout")
+    if any(type(tick) is not int or not 0 <= tick <= MAX_KERNEL_COUNTER for tick in (*before, *after)):
+        raise HostUnavailable("invalid_cpu_stat_counter")
     diff = tuple(new - old for old, new in zip(before, after))
     # In Linux, iowait can decrease. A negative difference here is still not a
     # valid accounting interval; discard context instead of clamping to zero.
@@ -97,6 +101,9 @@ def delta(previous, current, ticks_per_second=None):
     ticks_per_second = os.sysconf("SC_CLK_TCK") if ticks_per_second is None else ticks_per_second
     if type(ticks_per_second) is not int or ticks_per_second <= 0:
         raise HostUnavailable("invalid_clock_ticks")
+    if any(type(timestamp) is not int or not 0 <= timestamp <= MAX_MONOTONIC_NS
+           for timestamp in (previous.timestamp_ns, current.timestamp_ns)):
+        raise HostUnavailable("invalid_monotonic_timestamp")
     if current.timestamp_ns <= previous.timestamp_ns:
         raise HostUnavailable("nonpositive_host_window")
     old_cpus, new_cpus = dict(previous.per_cpu), dict(current.per_cpu)
