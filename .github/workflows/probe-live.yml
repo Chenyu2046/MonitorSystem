@@ -74,11 +74,21 @@ jobs:
             echo "Live experiment did not reach evidence creation." >&2
             exit 1
           fi
-          mkdir -p "$RUNNER_TEMP/probe-publish"
-          sudo -n cat "$evidence" > "$RUNNER_TEMP/probe-publish/result.json"
-          python3 benchmark/probe_reliability/report.py "$RUNNER_TEMP/probe-publish/result.json" \
-            --output "$RUNNER_TEMP/probe-publish/verified.json" \
-            --markdown "$RUNNER_TEMP/probe-publish/summary.md"
+          sudo -n cat "$evidence" > "$RUNNER_TEMP/probe-raw-structured.json"
+          set +e
+          python3 benchmark/probe_reliability/evidence_bundle.py create \
+            "$RUNNER_TEMP/probe-raw-structured.json" --out "$RUNNER_TEMP/probe-publish"
+          create_status=$?
+          set -e
+          if [[ "$create_status" != 0 && "$create_status" != 2 ]]; then
+            exit "$create_status"
+          fi
+          set +e
+          python3 benchmark/probe_reliability/evidence_bundle.py check "$RUNNER_TEMP/probe-publish"
+          check_status=$?
+          set -e
+          test "$create_status" = "$check_status"
+          exit "$check_status"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
