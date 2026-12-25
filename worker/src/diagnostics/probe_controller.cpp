@@ -417,6 +417,12 @@ int ReadBlockMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
 
   BlockIoDiagnosticSample sample;
   for (const auto& value : per_cpu) {
+    if (!detail::PlausibleBlockCounters(value.count, value.read_count,
+                                        value.write_count,
+                                        value.total_latency_ns,
+                                        value.max_latency_ns)) {
+      return -EAGAIN;  // concurrent copy may have observed a torn tuple
+    }
     if (!detail::CheckedCounterAdd(value.count, &sample.count) ||
         !detail::CheckedCounterAdd(value.read_count, &sample.read_count) ||
         !detail::CheckedCounterAdd(value.write_count, &sample.write_count) ||
@@ -426,6 +432,12 @@ int ReadBlockMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
     if (value.max_latency_ns > sample.max_latency_ns) {
       sample.max_latency_ns = value.max_latency_ns;
     }
+  }
+  if (!detail::PlausibleBlockCounters(sample.count, sample.read_count,
+                                      sample.write_count,
+                                      sample.total_latency_ns,
+                                      sample.max_latency_ns)) {
+    return -EAGAIN;
   }
   snapshot->block_io.push_back(sample);
   return 0;

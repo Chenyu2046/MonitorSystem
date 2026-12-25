@@ -489,6 +489,24 @@ void TestCounterOverflowIsNotTelemetry() {
   REQUIRE(c.Status(ProbeKind::kBlockIo).snapshot_error == -EOVERFLOW);
 }
 
+void TestBlockCounterPlausibility() {
+  using monitor::diagnostics::detail::PlausibleBlockCounters;
+  constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+  REQUIRE(PlausibleBlockCounters(0, 0, 0, 0, 0));
+  REQUIRE(PlausibleBlockCounters(2, 1, 1, 100, 70));
+  REQUIRE(PlausibleBlockCounters(4, 1, 2, 200, 50));
+  REQUIRE(PlausibleBlockCounters(3, 0, 0, 0, 0));
+  REQUIRE(PlausibleBlockCounters(max, max - 1, 1, max, max));
+  REQUIRE(!PlausibleBlockCounters(0, 0, 0, 1, 1));
+  REQUIRE(!PlausibleBlockCounters(1, 1, 1, 10, 10));
+  REQUIRE(!PlausibleBlockCounters(max, max, 1, max, 1));
+  REQUIRE(!PlausibleBlockCounters(2, 0, 0, 10, 11));
+  REQUIRE(!PlausibleBlockCounters(2, 0, 0, 1, 0));
+  REQUIRE(!PlausibleBlockCounters(3, 1, 1, 151, 50));
+  // High values must not overflow an intermediate count*max product.
+  REQUIRE(PlausibleBlockCounters(max, 0, 0, max, max));
+}
+
 }  // namespace
 
 int main() {
@@ -505,5 +523,6 @@ int main() {
   TestStatusReadOnlyAndInvalidKind();
   TestLoggingFailureDoesNotBreakOwnership();
   TestCounterOverflowIsNotTelemetry();
+  TestBlockCounterPlausibility();
   std::cout << "PASS deterministic probe reconciliation and native error-path tests (no live kernel measurements)\n";
 }
