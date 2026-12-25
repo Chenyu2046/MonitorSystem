@@ -355,25 +355,29 @@ std::vector<Evidence> EvidenceBuilder::Build(
           ValidProbeSignal(signal, "count")) {
         Add(&evidence, EvidenceType::kTcpRetrans, "DiagnosticSnapshot",
             signal.value(), signal.unit(), signal.anomaly_score(), timestamp,
-            "TCP retransmission aggregate", signal.target());
+            "TCP retransmissions since attach (cumulative count, not interval rate)",
+            signal.target());
       } else if (signal.metric() == "block_io_avg_latency_ms" && block_ok &&
                  ValidProbeSignal(signal, "ms")) {
         Add(&evidence, EvidenceType::kBpfBlockLatency,
             "DiagnosticSnapshot.block_io", signal.value(), signal.unit(),
             std::max(signal.anomaly_score(),
                      Severity(signal.value(), 10.0, 40.0)),
-            timestamp, "eBPF block I/O latency", signal.target());
+            timestamp, "eBPF block I/O mean latency since attach",
+            signal.target());
       } else if (signal.metric() == "scheduler_switches" && scheduler_ok &&
                  ValidProbeSignal(signal, "count")) {
         Add(&evidence, EvidenceType::kSchedulerSwitches,
             "DiagnosticSnapshot.scheduler", signal.value(), signal.unit(),
-            signal.anomaly_score(), timestamp, "scheduler context switches",
+            signal.anomaly_score(), timestamp,
+            "scheduler context switches since attach (cumulative count, not interval rate)",
             signal.target());
       } else if (signal.metric() == "scheduler_wakeups" && scheduler_ok &&
                  ValidProbeSignal(signal, "count")) {
         Add(&evidence, EvidenceType::kSchedulerWakeups,
             "DiagnosticSnapshot.scheduler", signal.value(), signal.unit(),
-            signal.anomaly_score(), timestamp, "scheduler wakeups",
+            signal.anomaly_score(), timestamp,
+            "scheduler wakeups since attach (cumulative count, not interval rate)",
             signal.target());
       }
     }
@@ -396,7 +400,8 @@ std::vector<Evidence> EvidenceBuilder::Build(
     }
     if (oncpu_ok && diagnostic.oncpu_profiles_size() > 0) {
       double samples = 0.0;
-      std::string detail = "top On-CPU profile entries";
+      std::string detail =
+          "top On-CPU profile entries (session cumulative samples, not CPU utilization)";
       bool has_stack = false;
       for (const auto& profile : diagnostic.oncpu_profiles()) {
         if (!ValidOnCpuProfile(profile)) {
@@ -415,7 +420,8 @@ std::vector<Evidence> EvidenceBuilder::Build(
     }
     if (offcpu_ok && diagnostic.offcpu_profiles_size() > 0) {
       double duration_ns = 0.0;
-      std::string detail = "top Off-CPU profile entries";
+      std::string detail =
+          "top Off-CPU profile entries (session cumulative wait durations, not a rate)";
       std::string lock_detail;
       double lock_duration_ns = 0.0;
       bool has_stack = false;
@@ -431,7 +437,9 @@ std::vector<Evidence> EvidenceBuilder::Build(
         if (HasLockWaitStack(profile)) {
           lock_duration_ns += profile.total_offcpu_ns();
           if (lock_detail.empty()) {
-            lock_detail = "lock-wait stack; " + StackSummary(profile, false);
+            lock_detail =
+                "possible lock-wait stack (symbol heuristic, session cumulative duration); " +
+                StackSummary(profile, false);
           }
         }
       }

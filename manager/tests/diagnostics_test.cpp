@@ -599,6 +599,39 @@ void TestMixedProfilesAggregateOnlyValidEntries() {
   }
 }
 
+void TestEvidenceDetailsDistinguishCumulativeProbeValuesFromRates() {
+  using monitor::diagnostics::EvidenceType;
+  monitor::diagnostics::EvidenceBuilder builder;
+  const auto evidence = builder.Build(MakeProbePayload(),
+                                      std::chrono::system_clock::now());
+  for (const auto& item : evidence) {
+    switch (item.type) {
+      case EvidenceType::kTcpRetrans:
+      case EvidenceType::kSchedulerSwitches:
+      case EvidenceType::kSchedulerWakeups:
+        assert(item.unit == "count");
+        assert(item.detail.find("since attach") != std::string::npos);
+        assert(item.detail.find("not interval rate") != std::string::npos);
+        break;
+      case EvidenceType::kBpfBlockLatency:
+        assert(item.unit == "ms");
+        assert(item.detail.find("mean latency since attach") != std::string::npos);
+        break;
+      case EvidenceType::kOnCpuStack:
+        assert(item.unit == "samples");
+        assert(item.detail.find("not CPU utilization") != std::string::npos);
+        break;
+      case EvidenceType::kOffCpuStack:
+      case EvidenceType::kLockWaitStack:
+        assert(item.unit == "ns");
+        assert(item.detail.find("session cumulative") != std::string::npos);
+        break;
+      default:
+        break;
+    }
+  }
+}
+
 /** @brief 验证单个 incident 持久化失败会保持 degraded 状态。 */
 void TestPersistenceFailureRemainsDegradedAfterOtherSuccess() {
   monitor::DiagnosticPersistenceState state;
@@ -683,6 +716,7 @@ int main() {
   TestZeroValuedProbeMetricsRemainEvidence();
   TestProfileEvidenceRequiresPositiveSamplesAndMeaningfulFrames();
   TestMixedProfilesAggregateOnlyValidEntries();
+  TestEvidenceDetailsDistinguishCumulativeProbeValuesFromRates();
   TestPersistenceFailureRemainsDegradedAfterOtherSuccess();
   TestMemoryOnlyPersistenceDoesNotAccumulatePendingIncidents();
   TestMysqlTimeoutParsing();
