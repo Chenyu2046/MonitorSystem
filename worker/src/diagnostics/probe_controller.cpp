@@ -116,12 +116,30 @@ struct OffCpuValue {
   std::uint64_t samples;
 };
 
-struct LoadedProbe {
-  // 一个已加载 BPF object 及其 links。libbpf 成功 attach perf event 后
-  // link 拥有 perf fd；只需销毁 link，不能再次 close 同一 fd。
-  bpf_object* object = nullptr;
-  std::vector<bpf_link*> links;
+struct ObjectDeleter {
+  void operator()(bpf_object* object) const noexcept { bpf_object__close(object); }
 };
+
+struct LinkDeleter {
+  void operator()(bpf_link* link) const noexcept { bpf_link__destroy(link); }
+};
+
+using BpfObject = std::unique_ptr<bpf_object, ObjectDeleter>;
+using BpfLink = std::unique_ptr<bpf_link, LinkDeleter>;
+
+struct LoadedProbe {
+  // Link destruction precedes object destruction, even on exception or a
+  // partially successful attach. A successful perf link owns its event fd.
+  BpfObject object;
+  std::vector<BpfLink> links;
+};
+
+// Modern libbpf returns nullptr and sets errno; older releases may return an
+// error pointer. Do not store either kind in a resource owner.
+int PointerError(const void* pointer) {
+  if (!pointer) return errno ? -errno : -EIO;
+  return static_cast<int>(libbpf_get_error(pointer));
+}
 
 /**
  * @brief 从 BPF stack map 读取 stack id 对应的地址序列。
@@ -166,17 +184,9 @@ const char* ObjectName(ProbeKind kind) {
 }
 
 void DestroyLoadedProbe(LoadedProbe* probe) {
-  if (!probe) {
-    return;
-  }
-  for (bpf_link* link : probe->links) {
-    bpf_link__destroy(link);
-  }
+  if (!probe) return;
   probe->links.clear();
-  if (probe->object) {
-    bpf_object__close(probe->object);
-    probe->object = nullptr;
-  }
+  probe->object.reset();
 }
 
 bool AttachGenericPrograms(bpf_object* object, LoadedProbe* loaded,
@@ -184,14 +194,15 @@ bool AttachGenericPrograms(bpf_object* object, LoadedProbe* loaded,
   bpf_program* program = nullptr;
   bpf_object__for_each_program(program, object) {
     bpf_link* link = bpf_program__attach(program);
-    const long attach_error = libbpf_get_error(link);
+    const int attach_error = PointerError(link);
     if (attach_error) {
       if (error) {
         *error = static_cast<int>(attach_error);
       }
       return false;
     }
-    loaded->links.push_back(link);
+    BpfLink owned_link(link);
+    loaded->links.push_back(std::move(owned_link));
   }
   return !loaded->links.empty();
 }
@@ -236,17 +247,17 @@ bool AttachOnCpuProgram(bpf_object* object, int sample_hz, LoadedProbe* loaded,
     }
 
     bpf_link* link = bpf_program__attach_perf_event(program, fd);
-    const long attach_error = libbpf_get_error(link);
-    if (!link || attach_error) {
-      const int saved_error =
-          attach_error ? static_cast<int>(attach_error) : -errno;
+    const int attach_error = PointerError(link);
+    if (attach_error) {
+      const int saved_error = attach_error;
       close(fd);  // ownership was not transferred on a failed attach.
       if (error) *error = saved_error ? saved_error : -EIO;
       return false;
     }
     // libbpf attaches and enables the event and transfers its fd to link.
     // https://github.com/torvalds/linux/blob/master/samples/bpf/trace_event_user.c
-    loaded->links.push_back(link);
+    BpfLink owned_link(link);
+    loaded->links.push_back(std::move(owned_link));
   }
   return true;
 }
@@ -254,44 +265,40 @@ bool AttachOnCpuProgram(bpf_object* object, int sample_hz, LoadedProbe* loaded,
 bool LoadProbe(const std::string& object_dir, ProbeKind kind, int sample_hz,
                LoadedProbe* loaded, int* error) {
   const std::string path = object_dir + "/" + ObjectName(kind);
-  bpf_object* object = bpf_object__open_file(path.c_str(), nullptr);
-  const long open_error = libbpf_get_error(object);
+  bpf_object* raw_object = bpf_object__open_file(path.c_str(), nullptr);
+  const int open_error = PointerError(raw_object);
   if (open_error) {
-    if (error) {
-      *error = static_cast<int>(open_error);
-    }
+    if (error) *error = open_error;
     return false;
   }
 
-  const int load_error = bpf_object__load(object);
+  LoadedProbe staged;
+  staged.object.reset(raw_object);
+  const int load_error = bpf_object__load(staged.object.get());
   if (load_error) {
-    if (error) {
-      *error = load_error;
-    }
-    bpf_object__close(object);
+    if (error) *error = load_error;
     return false;
   }
 
   const bool attached =
       kind == ProbeKind::kOnCpuProfile
-          ? AttachOnCpuProgram(object, sample_hz, loaded, error)
-          : AttachGenericPrograms(object, loaded, error);
+          ? AttachOnCpuProgram(staged.object.get(), sample_hz, &staged, error)
+          : AttachGenericPrograms(staged.object.get(), &staged, error);
   if (!attached) {
-    if (error && *error == 0) {
-      *error = -EINVAL;
-    }
-    DestroyLoadedProbe(loaded);
-    bpf_object__close(object);
+    if (error && *error == 0) *error = -EINVAL;
     return false;
   }
 
-  loaded->object = object;
+  // Publish only the complete collection of resources.
+  DestroyLoadedProbe(loaded);
+  loaded->object = std::move(staged.object);
+  loaded->links = std::move(staged.links);
   return true;
 }
 
 bool ReadTcpMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
   const int map_fd =
-      bpf_object__find_map_fd_by_name(loaded.object, "tcp_diag_map");
+      bpf_object__find_map_fd_by_name(loaded.object.get(), "tcp_diag_map");
   const int possible_cpus = libbpf_num_possible_cpus();
   if (map_fd < 0 || possible_cpus <= 0) {
     return false;
@@ -318,7 +325,7 @@ bool ReadTcpMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
 
 bool ReadBlockMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
   const int map_fd =
-      bpf_object__find_map_fd_by_name(loaded.object, "block_io_stats_map");
+      bpf_object__find_map_fd_by_name(loaded.object.get(), "block_io_stats_map");
   const int possible_cpus = libbpf_num_possible_cpus();
   if (map_fd < 0 || possible_cpus <= 0) {
     return false;
@@ -346,7 +353,7 @@ bool ReadBlockMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
 
 bool ReadSchedulerMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
   const int map_fd =
-      bpf_object__find_map_fd_by_name(loaded.object, "sched_stats_map");
+      bpf_object__find_map_fd_by_name(loaded.object.get(), "sched_stats_map");
   const int possible_cpus = libbpf_num_possible_cpus();
   if (map_fd < 0 || possible_cpus <= 0) {
     return false;
@@ -384,9 +391,9 @@ bool ReadSchedulerMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
 
 bool ReadOnCpuMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
   const int map_fd =
-      bpf_object__find_map_fd_by_name(loaded.object, "oncpu_stack_counts");
+      bpf_object__find_map_fd_by_name(loaded.object.get(), "oncpu_stack_counts");
   const int stack_map_fd =
-      bpf_object__find_map_fd_by_name(loaded.object, "oncpu_stack_traces");
+      bpf_object__find_map_fd_by_name(loaded.object.get(), "oncpu_stack_traces");
   const int possible_cpus = libbpf_num_possible_cpus();
   if (map_fd < 0 || possible_cpus <= 0) {
     return false;
@@ -420,9 +427,9 @@ bool ReadOnCpuMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
 
 bool ReadOffCpuMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
   const int map_fd =
-      bpf_object__find_map_fd_by_name(loaded.object, "offcpu_aggregate");
+      bpf_object__find_map_fd_by_name(loaded.object.get(), "offcpu_aggregate");
   const int stack_map_fd =
-      bpf_object__find_map_fd_by_name(loaded.object, "offcpu_stack_traces");
+      bpf_object__find_map_fd_by_name(loaded.object.get(), "offcpu_stack_traces");
   const int possible_cpus = libbpf_num_possible_cpus();
   if (map_fd < 0 || possible_cpus <= 0) {
     return false;
