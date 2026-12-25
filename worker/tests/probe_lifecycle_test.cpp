@@ -226,6 +226,72 @@ void TestAlwaysOnAndStackGate() {
   REQUIRE(calls->detach == (std::array<int, 5>{}));
 }
 
+void TestSnapshotFailureAtomicity() {
+  const auto t = Clock::time_point{} + 100s;
+  auto calls = std::make_shared<Calls>();
+  ProbeController c({}, 49, 5, DiagnosticProbeMode::kAdaptive, true, false,
+                    std::make_unique<FakeBackend>(calls));
+  DiagnosticSnapshot snapshot;
+  REQUIRE(!c.CollectSnapshot(nullptr));
+  REQUIRE(c.Apply(State::kDiagnostic, ProfileType::kOnCpu, t));
+  REQUIRE(c.CollectSnapshot(&snapshot));
+  REQUIRE(snapshot.tcp_available && snapshot.tcp.size() == 1);
+  REQUIRE(snapshot.block_io_available && snapshot.block_io.size() == 1);
+  REQUIRE(snapshot.scheduler_available && snapshot.scheduler.size() == 1);
+  REQUIRE(snapshot.tcp[0].retransmissions == 7);
+  REQUIRE(c.Status(ProbeKind::kTcp).snapshot_ok);
+
+  calls->read_error[Index(ProbeKind::kTcp)] = -EIO;
+  REQUIRE(!c.CollectSnapshot(&snapshot));
+  REQUIRE(snapshot.tcp_available && snapshot.tcp.empty());
+  REQUIRE(snapshot.block_io.size() == 1 && snapshot.scheduler.size() == 1);
+  REQUIRE(c.Status(ProbeKind::kTcp).attached);
+  REQUIRE(!c.Status(ProbeKind::kTcp).snapshot_ok);
+  REQUIRE(c.Status(ProbeKind::kTcp).last_error == 0);
+  REQUIRE(c.Status(ProbeKind::kTcp).snapshot_error == -EIO);
+
+  calls->read_error[Index(ProbeKind::kTcp)] = 0;
+  REQUIRE(c.CollectSnapshot(&snapshot));
+  REQUIRE(snapshot.tcp.size() == 1);
+  REQUIRE(c.Status(ProbeKind::kTcp).snapshot_ok);
+  REQUIRE(c.Status(ProbeKind::kTcp).snapshot_error == 0);
+  REQUIRE(calls->attach[Index(ProbeKind::kTcp)] == 1);
+
+  REQUIRE(c.Apply(State::kNormal, ProfileType::kOnCpu, t + 1s));
+  REQUIRE(c.CollectSnapshot(&snapshot));
+  REQUIRE(!snapshot.tcp_available && snapshot.tcp.empty());
+  REQUIRE(!snapshot.block_io_available && snapshot.block_io.empty());
+  REQUIRE(!snapshot.scheduler_available && snapshot.scheduler.empty());
+  REQUIRE(c.Status(ProbeKind::kTcp).snapshot_ok);
+  REQUIRE(c.Status(ProbeKind::kTcp).snapshot_error == 0);
+}
+
+void TestUnavailableBackend() {
+  const auto t = Clock::time_point{} + 100s;
+  auto calls = std::make_shared<Calls>();
+  calls->can_attach = false;
+  ProbeController c({}, 49, 5, DiagnosticProbeMode::kAdaptive, true, false,
+                    std::make_unique<FakeBackend>(calls));
+  DiagnosticSnapshot snapshot;
+  REQUIRE(c.Apply(State::kNormal, ProfileType::kOnCpu, t));
+  REQUIRE(c.CollectSnapshot(&snapshot));
+  REQUIRE(!c.Apply(State::kSuspect, ProfileType::kOnCpu, t + 1s));
+  REQUIRE(!c.CollectSnapshot(&snapshot));
+  REQUIRE(!c.Status(ProbeKind::kTcp).snapshot_ok);
+  REQUIRE(c.Status(ProbeKind::kTcp).snapshot_error == -ENOTSUP);
+  REQUIRE(c.Status(ProbeKind::kTcp).retry_count == 0);
+  REQUIRE(!c.Status(ProbeKind::kTcp).available && !snapshot.tcp_available);
+  REQUIRE(c.Status(ProbeKind::kScheduler).snapshot_ok);
+  REQUIRE(!c.Apply(State::kSuspect, ProfileType::kOnCpu, t + 10s));
+  REQUIRE(c.ApplyCount() == 2);
+  REQUIRE(calls->attach == (std::array<int, 5>{}));
+  REQUIRE(calls->read == (std::array<int, 5>{}));
+  REQUIRE(c.Apply(State::kNormal, ProfileType::kOnCpu, t + 11s));
+  REQUIRE(c.CollectSnapshot(&snapshot));
+  REQUIRE(c.Status(ProbeKind::kTcp).snapshot_ok);
+  REQUIRE(c.Status(ProbeKind::kTcp).snapshot_error == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -233,5 +299,7 @@ int main() {
   TestPerProbeBackoff();
   TestProfileLifecycleAndReset();
   TestAlwaysOnAndStackGate();
+  TestSnapshotFailureAtomicity();
+  TestUnavailableBackend();
   std::cout << "PASS deterministic probe reconciliation tests (fake backend, no kernel measurements)\n";
 }
