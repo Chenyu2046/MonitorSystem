@@ -215,6 +215,9 @@ def sample_rows(arm, protocol, environment, boundaries):
         duration = number(get(row, "window_s", where), f"{where}.window_s", 0.001)
         cpu = number(get(row, "cpu_percent_one_core", where), f"{where}.cpu_percent_one_core")
         number(get(row, "rss_mib", where), f"{where}.rss_mib")
+        workload_cpu = number(get(row, "workload_cpu_percent_one_core", where),
+                              f"{where}.workload_cpu_percent_one_core")
+        require(workload_cpu == 0 or phase == "load", f"{where}: workload outside load phase")
         alive = boolean(get(row, "workload_alive", where), f"{where}.workload_alive")
         require(alive == (phase == "load"), f"{where}: unexpected workload state")
         require(elapsed > last_time, f"{where}: nonmonotonic sample time")
@@ -226,7 +229,8 @@ def sample_rows(arm, protocol, environment, boundaries):
         require(elapsed-duration >= last_end[phase]-0.002, f"{where}: overlapping windows")
         require(.5*cadence <= duration <= 2*cadence, f"{where}: irregular sampling window")
         maximum_cpu = 100 * environment["affinity_cpus"] + 200 / quantum / duration
-        require(cpu <= maximum_cpu, f"{where}: impossible CPU percentage")
+        require(cpu <= maximum_cpu and workload_cpu <= maximum_cpu,
+                f"{where}: impossible CPU percentage")
         by_phase[phase].append(row)
         last_time, last_end[phase] = elapsed, elapsed
     for phase, phase_rows in by_phase.items():
@@ -280,7 +284,7 @@ def validate_observations(arm, boundaries):
         where = f"observations[{index}]"
         obj(observation, where)
         phase = get(observation, "phase", where)
-        require(phase in PHASES or phase == "shutdown", f"{where}: invalid phase")
+        require(phase in PHASES or phase in ("transition", "shutdown"), f"{where}: invalid phase")
         elapsed = number(get(observation, "elapsed_s", where), f"{where}.elapsed_s")
         sequence = integer(get(observation, "sample_sequence", where),
                            f"{where}.sample_sequence")
@@ -299,10 +303,10 @@ def validate_observations(arm, boundaries):
                 failed == requested-attached, f"{where}: contradictory probe status")
         require(ready == (attached == requested), f"{where}: misleading ready flag")
         require(snapshot_ok == (snapshot == requested), f"{where}: misleading snapshot flag")
-        if phase == "shutdown":
+        if phase in ("transition", "shutdown"):
+            validate_phase_time(phase, elapsed, boundaries, where)
             continue
-        start, end = boundaries[phase]
-        require(start-.002 <= elapsed <= end+.002, f"{where}: mislabeled phase")
+        validate_phase_time(phase, elapsed, boundaries, where)
         require(requested == expected_probes(arm["mode"], state),
                 f"{where}: wrong probe set for mode/state")
         by_phase[phase].append(observation)
@@ -325,27 +329,101 @@ def validate_observations(arm, boundaries):
     return by_phase
 
 
-def validate_rpc(arm, boundaries):
+def validate_rpc(arm, boundaries, observations=None):
     records = arr(get(arm, "rpc", "arm"), "rpc")
     latest, sequences = -1.0, set()
+    observed_sequences = None if observations is None else {
+        row["sample_sequence"] for row in observations}
     for phase in MEASURED_PHASES:
-        require(any(isinstance(row, dict) and row.get("phase") == phase
-                    and row.get("success") is True for row in records),
-                f"{phase}: no successful live RPC")
+        require(sum(isinstance(row, dict) and row.get("phase") == phase
+                    and row.get("success") is True for row in records) >= 2,
+                f"{phase}: fewer than two successful live RPCs")
     for index, row in enumerate(records):
         where = f"rpc[{index}]"
         obj(row, where)
         elapsed = number(get(row, "elapsed_s", where), f"{where}.elapsed_s")
         sequence = integer(get(row, "sample_sequence", where), f"{where}.sample_sequence")
         phase = get(row, "phase", where)
-        require(phase in PHASES or phase == "shutdown", f"{where}: invalid phase")
+        require(phase in PHASES or phase in ("transition", "shutdown"), f"{where}: invalid phase")
         success = boolean(get(row, "success", where), f"{where}.success")
         require(elapsed >= latest, f"{where}: nonmonotonic RPC observation time")
         latest = elapsed
         if success:
             require(sequence not in sequences, f"{where}: duplicate successful sequence")
+            require(observed_sequences is None or sequence in observed_sequences,
+                    f"{where}: RPC success without matching Worker observation")
             sequences.add(sequence)
-        if phase in PHASES:
-            start, end = boundaries[phase]
-            require(start-.002 <= elapsed <= end+.002, f"{where}: mislabeled phase")
+        elif phase in MEASURED_PHASES:
+            raise EvidenceError(f"{where}: terminal RPC failure in a measured phase")
+        validate_phase_time(phase, elapsed, boundaries, where)
     return len(sequences)
+
+
+def validate_phase_time(phase, elapsed, boundaries, where):
+    tolerance = .002
+    if phase == "shutdown":
+        require(elapsed >= boundaries["recovery"][1]-tolerance,
+                f"{where}: premature shutdown")
+    elif phase == "transition":
+        valid = any(boundaries[previous][1]-tolerance <= elapsed <= boundaries[nxt][0]+tolerance
+                    for previous, nxt in zip(PHASES, PHASES[1:]))
+        require(valid, f"{where}: transition event inside a measured phase")
+    else:
+        start, end = boundaries[phase]
+        require(start-tolerance <= elapsed <= end+tolerance, f"{where}: mislabeled phase")
+
+
+def validate_lifecycle(arm, boundaries):
+    events = arr(get(arm, "lifecycle", "arm"), "lifecycle")
+    require(bool(events), "missing actual attachment lifecycle")
+    active = set()
+    timeline = []
+    counts = {probe: {"attached": 0, "detached": 0, "attach_failures": 0}
+              for probe in sorted(PROBES)}
+    previous = -1.0
+    for index, row in enumerate(events):
+        where = f"lifecycle[{index}]"
+        obj(row, where)
+        probe = get(row, "probe", where)
+        require(probe in PROBES, f"{where}: unknown/stack probe in standard comparison")
+        elapsed = number(get(row, "elapsed_s", where), f"{where}.elapsed_s")
+        phase = get(row, "phase", where)
+        require(phase in PHASES or phase in ("transition", "shutdown"),
+                f"{where}: unknown phase")
+        validate_phase_time(phase, elapsed, boundaries, where)
+        require(elapsed >= previous, f"{where}: nonmonotonic event time")
+        previous = elapsed
+        event = get(row, "event", where)
+        error = get(row, "error", where)
+        require(type(error) is int, f"{where}: noninteger errno")
+        if event == "attached":
+            require(probe not in active and error == 0, f"{where}: double attach or errno")
+            active.add(probe)
+            counts[probe]["attached"] += 1
+        elif event == "detached":
+            require(probe in active and error == 0, f"{where}: detached unknown link")
+            active.remove(probe)
+            counts[probe]["detached"] += 1
+        elif event in ("attach_failed", "attach_unavailable"):
+            require(probe not in active and error != 0, f"{where}: invalid attach failure")
+            counts[probe]["attach_failures"] += 1
+        else:
+            raise EvidenceError(f"{where}: unknown lifecycle event")
+        timeline.append((elapsed, frozenset(active)))
+    require(not active, "probe links still active at graceful shutdown")
+    if arm["mode"] == "always-on":
+        require(all(row["attached"] == 1 and row["detached"] == 1
+                    for row in counts.values()),
+                "always-on recreated a link during the arm")
+    active_now = frozenset()
+    cursor = 0
+    # Lifecycle timestamps describe what was active at each post-snapshot log,
+    # rather than merely counting textual 'attached' messages.
+    for row in arm["observations"]:
+        elapsed = row["elapsed_s"]
+        while cursor < len(timeline) and timeline[cursor][0] <= elapsed:
+            active_now = timeline[cursor][1]
+            cursor += 1
+        require(active_now == frozenset(row["attached"]),
+                f"sample {row['sample_sequence']}: lifecycle and snapshot disagree")
+    return counts

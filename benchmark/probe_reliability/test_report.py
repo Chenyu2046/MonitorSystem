@@ -85,7 +85,8 @@ def sample_arm():
             "phase_boundaries_s": boundaries,
             "samples": [{"phase": phase, "elapsed_s": elapsed,
                          "window_s": 1, "cpu_percent_one_core": 1.2,
-                         "rss_mib": 4.0, "workload_alive": phase == "load"}
+                         "rss_mib": 4.0, "workload_alive": phase == "load",
+                         "workload_cpu_percent_one_core": 90.0 if phase == "load" else 0.0}
                         for phase in report.MEASURED_PHASES
                         for elapsed in range(boundaries[phase][0] + 1,
                                              boundaries[phase][1] + 1)]}
@@ -163,6 +164,20 @@ def observed_arm(mode="adaptive"):
                                             "ready": True, "snapshot_ok": True})
             fixture["rpc"].append({"phase": phase, "elapsed_s": elapsed+.7,
                                    "sample_sequence": sequence, "success": True})
+    if mode == "always-on":
+        fixture["lifecycle"] = [
+            {"probe": probe, "event": event, "error": 0,
+             "phase": phase, "elapsed_s": elapsed}
+            for event, phase, elapsed in [("attached", "warmup", .01),
+                                           ("detached", "shutdown", 45.1)]
+            for probe in sorted(report.PROBES)]
+    else:
+        fixture["lifecycle"] = [
+            {"probe": probe, "event": event, "error": 0,
+             "phase": phase, "elapsed_s": elapsed}
+            for event, phase, elapsed in [("attached", "load", 15.01),
+                                           ("detached", "recovery", 25.01)]
+            for probe in sorted(report.PROBES)]
     return fixture
 
 
@@ -215,6 +230,44 @@ class ObservationTests(unittest.TestCase):
                 row["success"] = False
         with self.assertRaises(report.EvidenceError):
             report.validate_rpc(arm, arm["phase_boundaries_s"])
+
+
+class LifecycleTests(unittest.TestCase):
+    def test_reconciles_attach_and_detach_against_samples(self):
+        for mode in report.MODES:
+            arm = observed_arm(mode)
+            stats = report.validate_lifecycle(arm, arm["phase_boundaries_s"])
+            self.assertEqual(stats["TCP"]["attached"], 1)
+            self.assertEqual(stats["TCP"]["detached"], 1)
+
+    def test_missing_detach_cannot_claim_cleanup(self):
+        arm = observed_arm("always-on")
+        arm["lifecycle"].pop()
+        with self.assertRaises(report.EvidenceError):
+            report.validate_lifecycle(arm, arm["phase_boundaries_s"])
+
+    def test_rejects_double_attach_and_snapshot_without_link(self):
+        arm = observed_arm()
+        arm["lifecycle"].insert(0, copy.deepcopy(arm["lifecycle"][0]))
+        with self.assertRaises(report.EvidenceError):
+            report.validate_lifecycle(arm, arm["phase_boundaries_s"])
+        arm = observed_arm()
+        arm["lifecycle"][0]["elapsed_s"] = 16
+        arm["lifecycle"].sort(key=lambda row: row["elapsed_s"])
+        with self.assertRaises(report.EvidenceError):
+            report.validate_lifecycle(arm, arm["phase_boundaries_s"])
+
+    def test_rejects_never_observed_rpc_success(self):
+        arm = observed_arm()
+        arm["rpc"][0]["sample_sequence"] = 99999
+        with self.assertRaises(report.EvidenceError):
+            report.validate_rpc(arm, arm["phase_boundaries_s"], arm["observations"])
+
+    def test_transition_in_measurement_rejected(self):
+        arm = observed_arm()
+        arm["lifecycle"][0]["phase"] = "transition"
+        with self.assertRaises(report.EvidenceError):
+            report.validate_lifecycle(arm, arm["phase_boundaries_s"])
 
 
 if __name__ == "__main__":
