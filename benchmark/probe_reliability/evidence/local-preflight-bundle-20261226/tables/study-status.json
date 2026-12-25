@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "comparison_status": "insufficient_complete_pairs",
+  "study_complete": false,
+  "accepted_pairs": [],
+  "preflight_blockers": [
+    "missing_or_unreadable_kernel_device:cpu_stat_monitor",
+    "missing_or_unreadable_kernel_device:cpu_softirq_monitor"
+  ],
+  "host_context_pairs": [],
+  "numeric_tables": "Only accepted matched arms; no fabricated measurements for excluded arms",
+  "units": {
+    "worker_cpu": "percent of one logical CPU",
+    "rss": "MiB",
+    "host": "procfs-visible CPU context; not isolated BPF overhead",
+    "delta": "adaptive minus always-on"
+  }
+}

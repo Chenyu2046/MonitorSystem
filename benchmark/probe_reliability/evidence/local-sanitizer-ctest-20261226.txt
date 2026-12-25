@@ -1,0 +1,29 @@
+Test project (local isolated build)
+      Start  1: diagnostics_test
+ 1/12 Test  #1: diagnostics_test ......................   Passed    0.04 sec
+      Start  2: probe_lifecycle_test
+ 2/12 Test  #2: probe_lifecycle_test ..................   Passed    0.04 sec
+      Start  3: network_sampling_test
+ 3/12 Test  #3: network_sampling_test .................   Passed    0.01 sec
+      Start  4: tc_filter_registry_test
+ 4/12 Test  #4: tc_filter_registry_test ...............   Passed    0.01 sec
+      Start  5: bpf_counter_contract_test
+ 5/12 Test  #5: bpf_counter_contract_test .............   Passed    0.01 sec
+      Start  6: bpf_block_io_contract_test
+ 6/12 Test  #6: bpf_block_io_contract_test ............   Passed    0.00 sec
+      Start  7: probe_map_traversal_test
+ 7/12 Test  #7: probe_map_traversal_test ..............   Passed    0.00 sec
+      Start  8: observability_state_regression_test
+ 8/12 Test  #8: observability_state_regression_test ...   Passed    0.03 sec
+      Start  9: cpu_stat_monitor_test
+ 9/12 Test  #9: cpu_stat_monitor_test .................   Passed    0.03 sec
+      Start 10: cpu_softirq_monitor_test
+10/12 Test #10: cpu_softirq_monitor_test ..............   Passed    0.03 sec
+      Start 12: collector_contract_test
+11/12 Test #12: collector_contract_test ...............   Passed    0.03 sec
+      Start 18: manager_diagnostics_test
+12/12 Test #18: manager_diagnostics_test ..............   Passed    0.05 sec
+
+100% tests passed, 0 tests failed out of 12
+
+Total Test time (real) =   0.28 sec

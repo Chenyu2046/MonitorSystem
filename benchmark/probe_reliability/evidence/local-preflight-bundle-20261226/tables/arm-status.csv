@@ -1,0 +1,7 @@
+﻿pair,order_within_pair,mode,executed,runner_valid,verifier_accepted,pair_accepted,reasons_json
+1,1,adaptive,False,,False,False,"[""arm not executed""]"
+1,2,always-on,False,,False,False,"[""arm not executed""]"
+2,1,always-on,False,,False,False,"[""arm not executed""]"
+2,2,adaptive,False,,False,False,"[""arm not executed""]"
+3,1,adaptive,False,,False,False,"[""arm not executed""]"
+3,2,always-on,False,,False,False,"[""arm not executed""]"

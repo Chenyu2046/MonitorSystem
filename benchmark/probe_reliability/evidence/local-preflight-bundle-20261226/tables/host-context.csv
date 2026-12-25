@@ -1,0 +1,1 @@
+﻿pair,mode,phase,sample_count,covered_seconds,host_busy_mean_pct,host_busy_p95_pct,host_busy_one_core_mean_pct,host_idle_mean_pct,host_iowait_mean_pct,host_steal_mean_pct,accounted_cpu_capacity_mean

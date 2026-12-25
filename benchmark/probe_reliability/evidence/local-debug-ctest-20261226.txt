@@ -1,45 +1,49 @@
 Test project (local isolated build)
       Start  1: diagnostics_test
- 1/20 Test  #1: diagnostics_test ......................   Passed    0.01 sec
+ 1/22 Test  #1: diagnostics_test ......................   Passed    0.01 sec
       Start  2: probe_lifecycle_test
- 2/20 Test  #2: probe_lifecycle_test ..................   Passed    0.00 sec
-      Start  3: tc_filter_registry_test
- 3/20 Test  #3: tc_filter_registry_test ...............   Passed    0.00 sec
-      Start  4: bpf_counter_contract_test
- 4/20 Test  #4: bpf_counter_contract_test .............   Passed    0.00 sec
-      Start  5: bpf_block_io_contract_test
- 5/20 Test  #5: bpf_block_io_contract_test ............   Passed    0.00 sec
-      Start  6: probe_map_traversal_test
- 6/20 Test  #6: probe_map_traversal_test ..............   Passed    0.00 sec
-      Start  7: observability_state_regression_test
- 7/20 Test  #7: observability_state_regression_test ...   Passed    0.00 sec
-      Start  8: cpu_stat_monitor_test
- 8/20 Test  #8: cpu_stat_monitor_test .................   Passed    0.00 sec
-      Start  9: observability_overhead_test
- 9/20 Test  #9: observability_overhead_test ...........   Passed    0.33 sec
-      Start 10: collector_contract_test
-10/20 Test #10: collector_contract_test ...............   Passed    0.01 sec
-      Start 11: perf_log_test
-11/20 Test #11: perf_log_test .........................   Passed    0.01 sec
-      Start 12: perf_log_log_gate
-12/20 Test #12: perf_log_log_gate .....................   Passed    0.00 sec
-      Start 13: perf_log_trace_gate
-13/20 Test #13: perf_log_trace_gate ...................   Passed    0.00 sec
-      Start 14: probe_experiment_cli_test
-14/20 Test #14: probe_experiment_cli_test .............   Passed    0.53 sec
-      Start 15: probe_experiment_python_tests
-15/20 Test #15: probe_experiment_python_tests .........   Passed    2.21 sec
-      Start 16: manager_diagnostics_test
-16/20 Test #16: manager_diagnostics_test ..............   Passed    0.01 sec
-      Start 17: manager_mysql_error_snapshot_test
-17/20 Test #17: manager_mysql_error_snapshot_test .....   Passed    0.00 sec
-      Start 18: manager_concurrency_test
-18/20 Test #18: manager_concurrency_test ..............   Passed    0.76 sec
-      Start 19: manager_cpu_overview_test
-19/20 Test #19: manager_cpu_overview_test .............   Passed    0.20 sec
-      Start 20: manager_health_score_test
-20/20 Test #20: manager_health_score_test .............   Passed    0.02 sec
+ 2/22 Test  #2: probe_lifecycle_test ..................   Passed    0.01 sec
+      Start  3: network_sampling_test
+ 3/22 Test  #3: network_sampling_test .................   Passed    0.00 sec
+      Start  4: tc_filter_registry_test
+ 4/22 Test  #4: tc_filter_registry_test ...............   Passed    0.00 sec
+      Start  5: bpf_counter_contract_test
+ 5/22 Test  #5: bpf_counter_contract_test .............   Passed    0.00 sec
+      Start  6: bpf_block_io_contract_test
+ 6/22 Test  #6: bpf_block_io_contract_test ............   Passed    0.00 sec
+      Start  7: probe_map_traversal_test
+ 7/22 Test  #7: probe_map_traversal_test ..............   Passed    0.00 sec
+      Start  8: observability_state_regression_test
+ 8/22 Test  #8: observability_state_regression_test ...   Passed    0.00 sec
+      Start  9: cpu_stat_monitor_test
+ 9/22 Test  #9: cpu_stat_monitor_test .................   Passed    0.01 sec
+      Start 10: cpu_softirq_monitor_test
+10/22 Test #10: cpu_softirq_monitor_test ..............   Passed    0.01 sec
+      Start 11: observability_overhead_test
+11/22 Test #11: observability_overhead_test ...........   Passed    0.53 sec
+      Start 12: collector_contract_test
+12/22 Test #12: collector_contract_test ...............   Passed    0.03 sec
+      Start 13: perf_log_test
+13/22 Test #13: perf_log_test .........................   Passed    0.02 sec
+      Start 14: perf_log_log_gate
+14/22 Test #14: perf_log_log_gate .....................   Passed    0.02 sec
+      Start 15: perf_log_trace_gate
+15/22 Test #15: perf_log_trace_gate ...................   Passed    0.01 sec
+      Start 16: probe_experiment_cli_test
+16/22 Test #16: probe_experiment_cli_test .............   Passed    0.66 sec
+      Start 17: probe_experiment_python_tests
+17/22 Test #17: probe_experiment_python_tests .........   Passed    2.51 sec
+      Start 18: manager_diagnostics_test
+18/22 Test #18: manager_diagnostics_test ..............   Passed    0.01 sec
+      Start 19: manager_mysql_error_snapshot_test
+19/22 Test #19: manager_mysql_error_snapshot_test .....   Passed    0.00 sec
+      Start 20: manager_concurrency_test
+20/22 Test #20: manager_concurrency_test ..............   Passed    0.87 sec
+      Start 21: manager_cpu_overview_test
+21/22 Test #21: manager_cpu_overview_test .............   Passed    0.24 sec
+      Start 22: manager_health_score_test
+22/22 Test #22: manager_health_score_test .............   Passed    0.03 sec
 
-100% tests passed, 0 tests failed out of 20
+100% tests passed, 0 tests failed out of 22
 
-Total Test time (real) =   4.13 sec
+Total Test time (real) =   5.01 sec

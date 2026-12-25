@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "kind": "kernscope_unsigned_reproducible_evidence",
+  "source_revision_declared": "edbf73c88ebe048496404d18f96bf557d74ddac6",
+  "comparison_status": "insufficient_complete_pairs",
+  "accepted_pairs": [],
+  "verifier_source_sha256": {
+    "report.py": "91da50acdfc65ddb8ad894473ad9296003878d21a6368db6df1bd422626b79ba",
+    "report_host.py": "660cbb46a7081572f6aee2396c4435c31a77be82d24e09c4eced00a7e29d7ebf",
+    "export_tables.py": "cedf933d6e43570763d219da55e7533af4c1b704379dc689a9b658a1553350f6"
+  },
+  "files": {
+    "result.json": {
+      "bytes": 1866,
+      "sha256": "a105a7cd76a53ae71eea5811b3a7405e00d50f9adeeafdbbdaa42a1d49298aeb"
+    },
+    "summary.md": {
+      "bytes": 1385,
+      "sha256": "6866f878929a76cc547936ae5fd1fb0c9e7616fd263635392ad5c7526e7e0c73"
+    },
+    "tables/arm-status.csv": {
+      "bytes": 443,
+      "sha256": "636466404fa5b98367bccc65757c3a8122641b9410a8c68738d6554db9eb59f8"
+    },
+    "tables/host-context.csv": {
+      "bytes": 201,
+      "sha256": "81a890f9282a3f620a5ed105502c2ee6580a1df9518e870dc1167645002084bf"
+    },
+    "tables/paired-deltas.csv": {
+      "bytes": 149,
+      "sha256": "b3c3fd215c4b4e7ad6b08fd3261e1bf3aca34b7e01c1e26f77bbca2dfd3d8b0c"
+    },
+    "tables/paired-summary.csv": {
+      "bytes": 85,
+      "sha256": "6a2c33f2640dc16dd5c13398b8831bb72fc14be4811847a38bace47c63e004c2"
+    },
+    "tables/study-status.json": {
+      "bytes": 601,
+      "sha256": "c04c80d28cebbbe020279f104915330bf0cf9a6a82abd3eb73e9d5763d4b4110"
+    },
+    "tables/worker-phase-metrics.csv": {
+      "bytes": 192,
+      "sha256": "e0f65a53cec81748b59e5580a555bc2f7d3e38d6d1a1ef1902141cc8f553f7fa"
+    },
+    "verified.json": {
+      "bytes": 2605,
+      "sha256": "473c4c3a01bfafe04b4c3ebdcc0a3d08921829115bc1302aa167bf7f58aa04ce"
+    }
+  },
+  "integrity_notice": "Unsigned manifest; hashes and recomputation detect changes, not authorship or claim of causal/production performance."
+}
