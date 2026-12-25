@@ -3,6 +3,19 @@ project(monitor_system LANGUAGES CXX)
 
 include(CTest)
 
+# Existing tests intentionally use assert() including around calls that execute
+# the behavior under test. Keep assertions enabled in test executables even
+# in optimized/sanitized builds; never change production compilation flags.
+function(monitor_keep_test_assertions)
+    foreach(target IN LISTS ARGN)
+        if(MSVC)
+            target_compile_options(${target} PRIVATE /UNDEBUG)
+        else()
+            target_compile_options(${target} PRIVATE -UNDEBUG)
+        endif()
+    endforeach()
+endfunction()
+
 set(CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
 set(CMAKE_CXX_STANDARD 17)
 

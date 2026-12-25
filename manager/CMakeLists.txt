@@ -143,4 +143,12 @@ if(BUILD_TESTING)
     )
     target_link_libraries(manager_health_score_test PRIVATE monitor_proto monitor_perf)
     add_test(NAME manager_health_score_test COMMAND manager_health_score_test)
+
+    monitor_keep_test_assertions(
+        manager_diagnostics_test
+        manager_mysql_error_snapshot_test
+        manager_concurrency_test
+        manager_cpu_overview_test
+        manager_health_score_test
+    )
 endif()

@@ -202,6 +202,17 @@ if(BUILD_TESTING)
     add_test(NAME perf_log_log_gate COMMAND perf_log_test log_gate)
     add_test(NAME perf_log_trace_gate COMMAND perf_log_test trace_gate)
 
+    monitor_keep_test_assertions(
+        diagnostics_test
+        cpu_stat_monitor_test
+        observability_overhead_test
+        collector_contract_test
+        perf_log_test
+        probe_lifecycle_test
+        probe_map_traversal_test
+        observability_state_regression_test
+    )
+
     find_program(MONITOR_PYTHON3_EXECUTABLE NAMES python3)
     if(MONITOR_PYTHON3_EXECUTABLE)
         set(PROBE_CLI_FLAGS)
