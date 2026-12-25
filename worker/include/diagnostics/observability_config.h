@@ -14,6 +14,14 @@
 
 namespace monitor::diagnostics {
 
+// Always-on deliberately keeps the three non-stack diagnostic probes active;
+// the default remains adaptive. Invalid values must never silently fall back.
+enum class DiagnosticProbeMode { kAdaptive, kAlwaysOn, kInvalid };
+
+DiagnosticProbeMode ParseDiagnosticProbeMode(const char* value);
+const char* DiagnosticProbeModeName(DiagnosticProbeMode mode);
+
+
 /**
  * @brief 诊断控制平面的不可变参数快照。
  *
@@ -39,6 +47,8 @@ struct ObservabilityConfig {
   int profiling_max_duration_sec = 30;
   int profiling_sample_hz = 49;
   int cooldown_sec = 30;
+  DiagnosticProbeMode probe_mode = DiagnosticProbeMode::kAdaptive;
+  bool stack_profiling_enabled = true;
   std::string ebpf_object_dir = "worker/src/ebpf/.output";
 
   std::size_t sender_max_queue_items = 32;
@@ -69,6 +79,11 @@ struct ObservabilityConfig {
 
   /** @brief 校验时间、阈值、队列和状态机参数是否满足基本约束。 */
   bool IsValid() const;
+
+  // Parse explicit experiment controls. Null parameters mean unset (defaults).
+  // Empty, unknown, and noncanonical values invalidate startup configuration.
+  bool ApplyProbeExperimentOptions(const char* mode, const char* disable_stack);
+  bool IsProbeModeSupported(bool ebpf_compiled) const;
 };
 
 }  // namespace monitor::diagnostics

@@ -8,12 +8,54 @@
 
 #include "diagnostics/observability_config.h"
 
+#include <string_view>
+
 namespace monitor::diagnostics {
+
+DiagnosticProbeMode ParseDiagnosticProbeMode(const char* value) {
+  if (!value || std::string_view(value) == "adaptive") {
+    return DiagnosticProbeMode::kAdaptive;
+  }
+  if (std::string_view(value) == "always-on") {
+    return DiagnosticProbeMode::kAlwaysOn;
+  }
+  return DiagnosticProbeMode::kInvalid;
+}
+
+const char* DiagnosticProbeModeName(DiagnosticProbeMode mode) {
+  switch (mode) {
+    case DiagnosticProbeMode::kAdaptive: return "adaptive";
+    case DiagnosticProbeMode::kAlwaysOn: return "always-on";
+    case DiagnosticProbeMode::kInvalid: return "invalid";
+  }
+  return "invalid";
+}
+
+bool ObservabilityConfig::ApplyProbeExperimentOptions(const char* mode,
+                                                      const char* disable_stack) {
+  probe_mode = ParseDiagnosticProbeMode(mode);
+  stack_profiling_enabled = true;
+  if (disable_stack) {
+    const std::string_view value(disable_stack);
+    if (value == "1") {
+      stack_profiling_enabled = false;
+    } else if (value != "0") {
+      probe_mode = DiagnosticProbeMode::kInvalid;
+    }
+  }
+  return probe_mode != DiagnosticProbeMode::kInvalid;
+}
+
+bool ObservabilityConfig::IsProbeModeSupported(bool ebpf_compiled) const {
+  return probe_mode == DiagnosticProbeMode::kAdaptive ||
+         (probe_mode == DiagnosticProbeMode::kAlwaysOn && ebpf_compiled);
+}
 
 bool ObservabilityConfig::IsValid() const {
   // 所有比较集中在这里，确保状态机、ProbeController 和发送队列看到的
   // 参数处于同一组基本不变量内；具体业务阈值仍由调用方解释。
-  return normal_interval_ms >= 1000 && suspect_interval_ms >= 1000 &&
+  return IsProbeModeSupported(true) &&
+         normal_interval_ms >= 1000 && suspect_interval_ms >= 1000 &&
          diagnostic_interval_ms >= 1000 && anomaly_enter_count > 0 &&
          diagnostic_enter_count > 0 && anomaly_exit_count > 0 &&
          profiling_duration_sec > 0 && profiling_max_duration_sec > 0 &&

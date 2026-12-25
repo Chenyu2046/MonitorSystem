@@ -28,6 +28,7 @@ namespace {
 using monitor::diagnostics::AnomalyDetector;
 using monitor::diagnostics::AnomalyResult;
 using monitor::diagnostics::DiagnosticSnapshot;
+using monitor::diagnostics::DiagnosticProbeMode;
 using monitor::diagnostics::ObservabilityConfig;
 using monitor::diagnostics::ObservabilityState;
 using monitor::diagnostics::ObservabilityStateMachine;
@@ -135,6 +136,38 @@ void TestAnomalyDetector() {
 }
 
 /** @brief 验证异常状态按连续样本和 profiling 时限推进。 */
+void TestProbeExperimentOptions() {
+  ObservabilityConfig config;
+  assert(config.ApplyProbeExperimentOptions(nullptr, nullptr));
+  assert(config.probe_mode == DiagnosticProbeMode::kAdaptive);
+  assert(config.stack_profiling_enabled);
+  assert(config.IsValid());
+  assert(config.IsProbeModeSupported(false));
+
+  assert(config.ApplyProbeExperimentOptions("always-on", "1"));
+  assert(config.probe_mode == DiagnosticProbeMode::kAlwaysOn);
+  assert(!config.stack_profiling_enabled);
+  assert(config.IsValid());
+  assert(config.IsProbeModeSupported(true));
+  assert(!config.IsProbeModeSupported(false));
+  assert(std::string(monitor::diagnostics::DiagnosticProbeModeName(config.probe_mode)) ==
+         "always-on");
+
+  for (const auto* invalid : {"", "Adaptive", "always_on", "adaptive "}) {
+    assert(!config.ApplyProbeExperimentOptions(invalid, nullptr));
+    assert(!config.IsValid());
+    assert(!config.IsProbeModeSupported(true));
+  }
+
+  for (const auto* invalid : {"", "true", "2", "0 "}) {
+    assert(!config.ApplyProbeExperimentOptions("adaptive", invalid));
+    assert(!config.IsValid());
+  }
+  assert(config.ApplyProbeExperimentOptions("adaptive", "0"));
+  assert(config.IsValid());
+  assert(config.stack_profiling_enabled);
+}
+
 void TestStateMachineTransitions() {
   ObservabilityConfig config;
   assert(config.IsValid());
@@ -410,6 +443,7 @@ void TestRemoteHealthFeedbackIsConservativeAndMonotonic() {
 
 int main() {
   TestAnomalyDetector();
+  TestProbeExperimentOptions();
   TestStateMachineTransitions();
   TestRecoveryHysteresis();
   TestProbeController();
