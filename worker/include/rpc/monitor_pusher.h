@@ -84,6 +84,7 @@ class MonitorPusher {
   std::unique_ptr<MetricCollector> collector_;
   std::unique_ptr<monitor::proto::GrpcManager::Stub> stub_;
   diagnostics::ObservabilityConfig observability_config_;
+  const bool diagnostic_log_enabled_;
   diagnostics::RemoteHealthFeedback remote_health_feedback_;
   diagnostics::AnomalyDetector anomaly_detector_;
   diagnostics::ObservabilityStateMachine state_machine_;

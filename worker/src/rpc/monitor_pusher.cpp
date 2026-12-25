@@ -27,6 +27,12 @@
 
 namespace {
 
+#ifdef ENABLE_EBPF
+constexpr bool kEbpfCompiled = true;
+#else
+constexpr bool kEbpfCompiled = false;
+#endif
+
 /**
  * @brief 读取一个必须为正整数的环境变量，非法值保留为无效配置。
  *
@@ -102,6 +108,14 @@ monitor::diagnostics::ObservabilityConfig MakeObservabilityConfig(
     } else {
       config.ebpf_object_dir.clear();
     }
+  }
+  if (!config.ApplyProbeExperimentOptions(
+          std::getenv("KERNSCOPE_PROBE_MODE"),
+          std::getenv("KERNSCOPE_BENCH_DISABLE_STACK_PROFILING"))) {
+    std::cerr << "Invalid probe experiment options: KERNSCOPE_PROBE_MODE must "
+                 "be adaptive or always-on; "
+                 "KERNSCOPE_BENCH_DISABLE_STACK_PROFILING must be 0 or 1"
+              << std::endl;
   }
   return config;
 }
@@ -337,6 +351,7 @@ MonitorPusher::MonitorPusher(const std::string& manager_address,
       interval_seconds_(interval_seconds),
       running_(false),
       observability_config_(MakeObservabilityConfig(interval_seconds)),
+      diagnostic_log_enabled_(IsDiagnosticLogEnabled()),
       remote_health_feedback_(std::chrono::milliseconds(
           std::max<std::int64_t>(
               5000, static_cast<std::int64_t>(
@@ -346,7 +361,10 @@ MonitorPusher::MonitorPusher(const std::string& manager_address,
       state_machine_(observability_config_),
       probe_controller_(observability_config_.ebpf_object_dir,
                         observability_config_.profiling_sample_hz,
-                        observability_config_.profiling_max_duration_sec),
+                        observability_config_.profiling_max_duration_sec,
+                        observability_config_.probe_mode,
+                        observability_config_.stack_profiling_enabled,
+                        diagnostic_log_enabled_),
       send_queue_(observability_config_.sender_max_queue_items,
                   observability_config_.sender_max_queue_bytes) {
   sample_session_id_ = GenerateSampleSessionId();
@@ -371,9 +389,20 @@ bool MonitorPusher::Start() {
   if (!running_.compare_exchange_strong(expected, true)) {
     return false;
   }
-  if (!observability_config_.IsValid() || !collector_->Init()) {
+  if (!observability_config_.IsValid()) {
     running_.store(false);
     std::cerr << "MonitorPusher startup validation failed" << std::endl;
+    return false;
+  }
+  if (!observability_config_.IsProbeModeSupported(kEbpfCompiled)) {
+    running_.store(false);
+    std::cerr << "Always-on probe baseline requires ENABLE_EBPF=ON"
+              << std::endl;
+    return false;
+  }
+  if (!collector_->Init()) {
+    running_.store(false);
+    std::cerr << "MetricCollector initialization failed" << std::endl;
     return false;
   }
   // 先打开队列，再启动消费者，保证采集线程创建后可以立即入队。
@@ -468,7 +497,7 @@ bool MonitorPusher::PushOnce() {
   const bool probes_ready =
       probe_controller_.Apply(state, SelectProfileType(anomaly));
   const auto probe_apply_us = perf::ElapsedUs(probe_apply_start);
-  if (IsDiagnosticLogEnabled()) {
+  if (diagnostic_log_enabled_) {
     const auto timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                   std::chrono::system_clock::now().time_since_epoch())
                                   .count();
