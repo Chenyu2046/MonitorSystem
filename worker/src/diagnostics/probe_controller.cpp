@@ -19,7 +19,6 @@
 #include <vector>
 
 #ifdef ENABLE_EBPF
-#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -118,11 +117,10 @@ struct OffCpuValue {
 };
 
 struct LoadedProbe {
-  // 一个已加载 BPF object 及其 link/perf fd 的 RAII 前置状态；销毁函数
-  // 负责 detach link、关闭 perf fd 并释放 object。
+  // 一个已加载 BPF object 及其 links。libbpf 成功 attach perf event 后
+  // link 拥有 perf fd；只需销毁 link，不能再次 close 同一 fd。
   bpf_object* object = nullptr;
   std::vector<bpf_link*> links;
-  std::vector<int> perf_fds;
 };
 
 /**
@@ -175,10 +173,6 @@ void DestroyLoadedProbe(LoadedProbe* probe) {
     bpf_link__destroy(link);
   }
   probe->links.clear();
-  for (const int fd : probe->perf_fds) {
-    close(fd);
-  }
-  probe->perf_fds.clear();
   if (probe->object) {
     bpf_object__close(probe->object);
     probe->object = nullptr;
@@ -232,7 +226,8 @@ bool AttachOnCpuProgram(bpf_object* object, int sample_hz, LoadedProbe* loaded,
 
   for (int cpu = 0; cpu < possible_cpus; ++cpu) {
     const int fd =
-        static_cast<int>(syscall(SYS_perf_event_open, &attr, -1, cpu, -1, 0));
+        static_cast<int>(syscall(SYS_perf_event_open, &attr, -1, cpu, -1,
+                                 PERF_FLAG_FD_CLOEXEC));
     if (fd < 0) {
       if (error) {
         *error = -errno;
@@ -242,18 +237,16 @@ bool AttachOnCpuProgram(bpf_object* object, int sample_hz, LoadedProbe* loaded,
 
     bpf_link* link = bpf_program__attach_perf_event(program, fd);
     const long attach_error = libbpf_get_error(link);
-    if (attach_error || ioctl(fd, PERF_EVENT_IOC_ENABLE, 0) != 0) {
-      if (error) {
-        *error = attach_error ? static_cast<int>(attach_error) : -errno;
-      }
-      if (!attach_error) {
-        bpf_link__destroy(link);
-      }
-      close(fd);
+    if (!link || attach_error) {
+      const int saved_error =
+          attach_error ? static_cast<int>(attach_error) : -errno;
+      close(fd);  // ownership was not transferred on a failed attach.
+      if (error) *error = saved_error ? saved_error : -EIO;
       return false;
     }
+    // libbpf attaches and enables the event and transfers its fd to link.
+    // https://github.com/torvalds/linux/blob/master/samples/bpf/trace_event_user.c
     loaded->links.push_back(link);
-    loaded->perf_fds.push_back(fd);
   }
   return true;
 }
