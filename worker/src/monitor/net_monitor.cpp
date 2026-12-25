@@ -1,4 +1,5 @@
 #include "monitor/net_monitor.h"
+#include "monitor/detail/network_topology.h"
 
 #include <chrono>
 #include <fstream>
@@ -44,15 +45,8 @@ CollectStatus NetMonitor::UpdateOnce(
   if (!ReadNetDevSnapshot(file, &current)) return fail();
   const auto now = std::chrono::steady_clock::now();
   std::vector<detail::NetInterfaceSample> interfaces;
-  interfaces.reserve(current.size());
-  for (auto& sample : current) {
-    if (sample.name == "lo") continue;
-    // Resolve fresh identity each cycle; never carry a baseline across a
-    // known interface deletion/recreation or rename.
-    const auto ifindex = if_nametoindex(sample.name.c_str());
-    if (ifindex == 0) return fail();
-    interfaces.push_back({ifindex, std::move(sample)});
-  }
+  if (!detail::ResolveNetDevInterfaces(
+          current, detail::ResolveNetworkIfIndex, &interfaces)) return fail();
   std::vector<detail::NetRateSample> rates;
   const auto status = rate_tracker_.Update(interfaces, now, &rates);
   if (status == detail::NetRateStatus::kError) return fail();

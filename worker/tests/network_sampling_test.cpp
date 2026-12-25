@@ -4,7 +4,7 @@
 #include <limits>
 #include <sstream>
 
-#include "monitor/detail/network_rate_tracker.h"
+#include "monitor/detail/network_topology.h"
 
 namespace {
 void Check(bool ok, const char* message) {
@@ -185,6 +185,46 @@ void TestWholeCycleRatePublication() {
             NetRateStatus::kReady && rates[0].rates.rcv_kib_per_second == 1,
         "failed input did not partially overwrite baselines");
 }
+void TestResolveSnapshotIdentity() {
+  std::vector<monitor::NetRawSample> samples{
+      Interface(2, "eth0", 0).sample,
+      Interface(3, "eth1", 0).sample,
+      Interface(1, "lo", 0).sample};
+  std::vector<monitor::detail::NetInterfaceSample> output;
+  auto resolver = [](const std::string& name) {
+    if (name == "eth0") return 2u;
+    if (name == "eth1") return 3u;
+    return 0u;
+  };
+  Check(monitor::detail::ResolveNetDevInterfaces(samples, resolver, &output) &&
+            output.size() == 2 && output[1].ifindex == 3,
+        "fresh resolved identity uses non-loopback rows");
+  Check(!monitor::detail::ResolveNetDevInterfaces(
+            samples, [](const std::string&) { return 2u; }, &output),
+        "ambiguous duplicate indexes rejected");
+  samples[0].name = "renamed";
+  Check(!monitor::detail::ResolveNetDevInterfaces(samples, resolver, &output)
+            && output.size() == 2 && output[0].sample.name == "eth0",
+        "unresolvable identity rejects whole snapshot without partial output");
+}
+
+void TestFixedTopologyLatchesChanges() {
+  monitor::detail::FixedNetworkTopology topology;
+  const std::vector<monitor::detail::NetInterfaceSample> original{
+      Interface(2, "eth0", 1), Interface(3, "eth1", 2)};
+  Check(topology.Reset(original), "initial topology");
+  Check(topology.Observe({Interface(3, "eth1", 9),
+                          Interface(2, "eth0", 8)}),
+        "counter/row order changes are not topology changes");
+  Check(!topology.Observe({Interface(2, "eth0", 2)}),
+        "interface disappearance invalidates coverage");
+  Check(!topology.Observe(original),
+        "reappearance alone cannot prove original TC filter remains attached");
+  Check(topology.Reset(original), "explicit restart restores known coverage");
+  Check(!topology.Observe({Interface(2, "renamed", 1),
+                           Interface(3, "eth1", 2)}),
+        "ifindex-name identity change also invalidates coverage");
+}
 }  // namespace
 
 int main() {
@@ -195,5 +235,7 @@ int main() {
   TestRateArithmetic();
   TestBaselinesFollowNetworkIdentity();
   TestWholeCycleRatePublication();
+  TestResolveSnapshotIdentity();
+  TestFixedTopologyLatchesChanges();
   std::cout << "network sampling contract cases passed\n";
 }

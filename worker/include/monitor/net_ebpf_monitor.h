@@ -8,14 +8,12 @@
  * 计算速率；eBPF 不可用或读取失败时直接返回采集错误。
  */
 
-#include <chrono>
-#include <memory>
-#include <string>
-#include <unordered_map>
+#include <cstdint>
 #include <vector>
 
 #include "monitor/monitor_inter.h"
 #include "monitor/detail/tc_filter_registry.h"
+#include "monitor/detail/network_topology.h"
 
 struct net_stats_bpf;
 
@@ -50,40 +48,19 @@ class NetEbpfMonitor : public MonitorInter {
   /** 仅分离本实例持有的 TC filters；失败时保留记录和 skeleton 供重试。 */
   bool CleanupEbpf();
 
-  /** 根据 ifindex 获取网卡名称，优先使用用户态缓存。 */
-  std::string GetIfName(uint32_t ifindex);
-
-  struct NetStats {
-    uint64_t rcv_bytes = 0;
-    uint64_t rcv_packets = 0;
-    uint64_t snd_bytes = 0;
-    uint64_t snd_packets = 0;
-  };
-
+  using NetStats = detail::NetTrafficCounters;
   /** 读取 Per-CPU map 并把同一网卡的计数合并为一个快照。 */
   bool ReadAggregatedStats(uint32_t ifindex, NetStats* stats);
 
-  // 上一次采集的数据，用于计算速率
-  struct NetStatCache {
-    uint64_t rcv_bytes;
-    uint64_t rcv_packets;
-    uint64_t snd_bytes;
-    uint64_t snd_packets;
-    std::chrono::steady_clock::time_point timestamp;
-  };
-
-  std::unordered_map<uint32_t, NetStatCache> cache_;        // key: ifindex
-  std::unordered_map<uint32_t, std::string> ifname_cache_;  // ifindex -> name
+  detail::NetworkRateTracker rate_tracker_;
+  detail::FixedNetworkTopology topology_;
   detail::TcFilterRegistry tc_filters_;  // 每个已挂载方向的完整所有权记录
-  std::vector<uint32_t> interface_set_;
   std::vector<NetStats> per_cpu_stats_;
 
   struct net_stats_bpf* skel_ = nullptr;
   int map_fd_ = -1;
   bool loaded_ = false;
-  int consecutive_read_failures_ = 0;
 
-  std::chrono::steady_clock::time_point last_update_;
 };
 
 }  // namespace monitor

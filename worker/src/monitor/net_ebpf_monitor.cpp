@@ -8,26 +8,18 @@
 
 #include "monitor/net_ebpf_monitor.h"
 
-#include <dirent.h>
 #include <errno.h>
 #include <net/if.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <cstring>
 #include <cstdlib>
 #include <utility>
-#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
-#include <linux/if_link.h>
-#include <linux/netlink.h>
-#include <linux/pkt_sched.h>
-#include <linux/rtnetlink.h>
 
 #include "monitor_info.pb.h"
 #include "monitor/net_monitor.h"
@@ -37,27 +29,12 @@
 
 namespace monitor {
 
-// 枚举 /sys/class/net，得到当前系统可见网卡的 ifindex。
-static std::vector<uint32_t> GetAllIfIndexes() {
-  std::vector<uint32_t> indexes;
-  DIR* dir = opendir("/sys/class/net");
-  if (!dir) return indexes;
-
-  struct dirent* entry;
-  while ((entry = readdir(dir)) != nullptr) {
-    if (entry->d_name[0] == '.') continue;
-    if (strcmp(entry->d_name, "lo") == 0) continue;
-
-    unsigned int ifindex = if_nametoindex(entry->d_name);
-    if (ifindex > 0) {
-      indexes.push_back(ifindex);
-    }
-  }
-  closedir(dir);
-  return indexes;
-}
-
 namespace {
+
+bool ReadProcNetDev(std::vector<NetRawSample>* out) {
+  std::ifstream file("/proc/net/dev");
+  return file.is_open() && ReadNetDevSnapshot(file, out);
+}
 
 bool TcDiagnosticLogEnabled() {
   const char* value = std::getenv("KERNSCOPE_DIAGNOSTIC_LOG");
@@ -152,9 +129,7 @@ struct LibbpfTcOps {
 
 }  // namespace
 
-NetEbpfMonitor::NetEbpfMonitor() {
-  last_update_ = std::chrono::steady_clock::now();
-}
+NetEbpfMonitor::NetEbpfMonitor() = default;
 
 NetEbpfMonitor::~NetEbpfMonitor() {
   if (!CleanupEbpf() && skel_) {
@@ -197,10 +172,17 @@ bool NetEbpfMonitor::InitEbpf() {
     return false;
   }
 
-  auto ifindexes = GetAllIfIndexes();
-  if (ifindexes.size() > 64 || ifindexes.empty()) {
+  std::vector<NetRawSample> proc_snapshot;
+  std::vector<detail::NetInterfaceSample> interfaces;
+  if (!ReadProcNetDev(&proc_snapshot) ||
+      !detail::ResolveNetDevInterfaces(
+          proc_snapshot, detail::ResolveNetworkIfIndex, &interfaces) ||
+      interfaces.size() > 64) {
     return false;
   }
+  std::vector<std::uint32_t> ifindexes;
+  ifindexes.reserve(interfaces.size());
+  for (const auto& row : interfaces) ifindexes.push_back(row.ifindex);
   const int ingress_fd = bpf_program__fd(skel_->progs.tc_ingress);
   const int egress_fd = bpf_program__fd(skel_->progs.tc_egress);
   if (ingress_fd < 0 || egress_fd < 0) {
@@ -217,8 +199,19 @@ bool NetEbpfMonitor::InitEbpf() {
               << std::endl;
     return false;
   }
-  // Publish interface coverage only after every ingress/egress succeeded.
-  interface_set_ = std::move(ifindexes);
+  // Publish interface coverage only after every ingress/egress succeeded
+  // and the observed name/index set has remained stable during attach.
+  std::vector<NetRawSample> final_snapshot;
+  std::vector<detail::NetInterfaceSample> final_interfaces;
+  if (!topology_.Reset(interfaces) || !ReadProcNetDev(&final_snapshot) ||
+      !detail::ResolveNetDevInterfaces(final_snapshot,
+                                      detail::ResolveNetworkIfIndex,
+                                      &final_interfaces) ||
+      !topology_.Observe(final_interfaces)) {
+    std::cerr << "TC network interface inventory changed during attach"
+              << std::endl;
+    return false;
+  }
   std::cout << "NetEbpfMonitor: eBPF TC hook loaded successfully" << std::endl;
   return true;
 }
@@ -236,9 +229,8 @@ bool NetEbpfMonitor::CleanupEbpf() {
   const bool had_session = skel_ != nullptr || !tc_filters_.Empty();
   loaded_ = false;
   map_fd_ = -1;
-  interface_set_.clear();
-  cache_.clear();
-  ifname_cache_.clear();
+  topology_.Clear();
+  rate_tracker_.Clear();
   per_cpu_stats_.clear();
 
   // Neither delete clsact nor flush all ingress/egress filters, including
@@ -258,46 +250,6 @@ bool NetEbpfMonitor::CleanupEbpf() {
     LogTcCleanup(0, "clean");
   }
   return true;
-}
-
-static bool ReadErrorCounters(const std::string& ifname, uint64_t* err_in,
-                              uint64_t* err_out, uint64_t* drop_in,
-                              uint64_t* drop_out) {
-  std::ifstream file("/proc/net/dev");
-  if (!file.is_open()) return false;
-  std::string line;
-  if (!std::getline(file, line) || !std::getline(file, line)) return false;
-
-  while (std::getline(file, line)) {
-    if (line.find_first_not_of(" \t\r\n") == std::string::npos) continue;
-    NetRawSample sample;
-    if (!ParseNetDevLine(line, &sample)) return false;
-    if (sample.name != ifname) continue;
-    *err_in = sample.err_in;
-    *err_out = sample.err_out;
-    *drop_in = sample.drop_in;
-    *drop_out = sample.drop_out;
-    return true;
-  }
-  return false;
-}
-
-std::string NetEbpfMonitor::GetIfName(uint32_t ifindex) {
-  // 先查缓存
-  auto it = ifname_cache_.find(ifindex);
-  if (it != ifname_cache_.end()) {
-    return it->second;
-  }
-
-  // 使用 if_indextoname 获取网卡名
-  char ifname[IF_NAMESIZE];
-  if (if_indextoname(ifindex, ifname) != nullptr) {
-    std::string name(ifname);
-    ifname_cache_[ifindex] = name;
-    return name;
-  }
-
-  return "";
 }
 
 bool NetEbpfMonitor::ReadAggregatedStats(uint32_t ifindex, NetStats* stats) {
@@ -325,84 +277,48 @@ bool NetEbpfMonitor::ReadAggregatedStats(uint32_t ifindex, NetStats* stats) {
 
 CollectStatus NetEbpfMonitor::UpdateOnce(
     monitor::proto::MonitorInfo* monitor_info) {
-  if (!monitor_info || !loaded_ || map_fd_ < 0) return CollectStatus::kError;
-  auto current_interfaces = GetAllIfIndexes();
-  std::sort(current_interfaces.begin(), current_interfaces.end());
-  auto expected_interfaces = interface_set_;
-  std::sort(expected_interfaces.begin(), expected_interfaces.end());
-  if (current_interfaces != expected_interfaces) return CollectStatus::kError;
+  if (!monitor_info || !loaded_ || map_fd_ < 0 || !topology_.Valid())
+    return CollectStatus::kError;
+
+  const auto fail = [this] {
+    rate_tracker_.Clear();
+    return CollectStatus::kError;
+  };
+
+  // Read all interface error/drop counters from one validated procfs
+  // traversal. The BPF map is sampled afterwards; these counters are not
+  // claimed to be an atomic cross-source kernel snapshot.
+  std::vector<NetRawSample> proc_snapshot;
+  if (!ReadProcNetDev(&proc_snapshot)) return fail();
+  std::vector<detail::NetInterfaceSample> interfaces;
+  if (!detail::ResolveNetDevInterfaces(proc_snapshot,
+                                       detail::ResolveNetworkIfIndex,
+                                       &interfaces) ||
+      !topology_.Observe(interfaces)) {
+    // Hotplug/reuse can remove the underlying attached filters. Do not
+    // resume merely because an ifindex or name reappears in another cycle.
+    topology_.Invalidate();
+    std::cerr << "TC network interface inventory changed; restart required"
+              << std::endl;
+    return fail();
+  }
 
   const auto now = std::chrono::steady_clock::now();
-  struct InterfaceStats {
-    uint32_t ifindex;
+  for (auto& row : interfaces) {
     NetStats stats;
-    NetStatCache previous{};
-    bool has_previous = false;
-    uint64_t err_in = 0;
-    uint64_t err_out = 0;
-    uint64_t drop_in = 0;
-    uint64_t drop_out = 0;
-  };
-  std::vector<InterfaceStats> current;
-  bool not_ready = false;
-  for (const uint32_t ifindex : interface_set_) {
-    InterfaceStats value;
-    value.ifindex = ifindex;
-    if (!ReadAggregatedStats(ifindex, &value.stats)) return CollectStatus::kError;
-    const std::string ifname = GetIfName(ifindex);
-    if (ifname.empty() || !ReadErrorCounters(ifname, &value.err_in,
-                                              &value.err_out, &value.drop_in,
-                                              &value.drop_out)) {
-      return CollectStatus::kError;
-    }
-    const auto it = cache_.find(ifindex);
-    if (it == cache_.end()) {
-      not_ready = true;
-    } else {
-      const auto& previous = it->second;
-      value.previous = previous;
-      value.has_previous = true;
-      if (value.stats.rcv_bytes < previous.rcv_bytes ||
-          value.stats.rcv_packets < previous.rcv_packets ||
-          value.stats.snd_bytes < previous.snd_bytes ||
-          value.stats.snd_packets < previous.snd_packets ||
-          std::chrono::duration<double>(now - previous.timestamp).count() <=
-              0) {
-        not_ready = true;
-      }
-    }
-    current.push_back(value);
+    if (!ReadAggregatedStats(row.ifindex, &stats)) return fail();
+    // Preserve the error/drop cumulative values from the shared procfs
+    // snapshot, replacing only traffic counters with the TC source.
+    row.sample.rcv_bytes = stats.rcv_bytes;
+    row.sample.rcv_packets = stats.rcv_packets;
+    row.sample.snd_bytes = stats.snd_bytes;
+    row.sample.snd_packets = stats.snd_packets;
   }
-
-  for (const auto& value : current) {
-    cache_[value.ifindex] = {value.stats.rcv_bytes, value.stats.rcv_packets,
-                             value.stats.snd_bytes, value.stats.snd_packets,
-                             now};
-  }
-  if (not_ready) return CollectStatus::kNotReady;
-
-  for (const auto& value : current) {
-    if (!value.has_previous) return CollectStatus::kNotReady;
-    const auto& previous = value.previous;
-    const double seconds = std::chrono::duration<double>(
-                               now - previous.timestamp)
-                               .count();
-    auto* net = monitor_info->add_net_info();
-    net->set_name(GetIfName(value.ifindex));
-    net->set_rcv_rate((value.stats.rcv_bytes - previous.rcv_bytes) /
-                      1024.0 / seconds);
-    net->set_send_rate((value.stats.snd_bytes - previous.snd_bytes) /
-                       1024.0 / seconds);
-    net->set_rcv_packets_rate(
-        (value.stats.rcv_packets - previous.rcv_packets) / seconds);
-    net->set_send_packets_rate(
-        (value.stats.snd_packets - previous.snd_packets) / seconds);
-    net->set_err_in(value.err_in);
-    net->set_err_out(value.err_out);
-    net->set_drop_in(value.drop_in);
-    net->set_drop_out(value.drop_out);
-    net->set_sample_valid(true);
-  }
+  std::vector<detail::NetRateSample> rates;
+  const auto status = rate_tracker_.Update(interfaces, now, &rates);
+  if (status == detail::NetRateStatus::kError) return fail();
+  if (status == detail::NetRateStatus::kNotReady) return CollectStatus::kNotReady;
+  AppendNetworkRates(rates, monitor_info);
   return CollectStatus::kOk;
 }
 
