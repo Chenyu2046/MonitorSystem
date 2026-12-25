@@ -1,0 +1,44 @@
+name: KernScope probe regression
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'worker/**'
+      - 'manager/**'
+      - 'proto/**'
+      - 'common/**'
+      - 'benchmark/probe_reliability/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/probe-unit.yml'
+permissions:
+  contents: read
+concurrency:
+  group: probe-unit-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [Debug, Release]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config libgrpc++-dev \
+            libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
+      - name: Build real Worker and Manager without privileged dependencies
+        run: |
+          cmake -S . -B build-check -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DENABLE_EBPF=OFF -DENABLE_MYSQL=OFF -DBUILD_BENCHMARK=OFF \
+            -DBUILD_TESTING=ON -DBUILD_MANAGER=ON
+          cmake --build build-check --parallel 2
+      - name: Run assertion-enabled CTest suite
+        run: ctest --test-dir build-check --output-on-failure --no-tests=error
