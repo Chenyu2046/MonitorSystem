@@ -1,6 +1,5 @@
 #include "monitor/net_monitor.h"
 
-#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <utility>
@@ -8,7 +7,25 @@
 
 namespace monitor {
 
+void AppendNetworkRates(const std::vector<detail::NetRateSample>& rates,
+                        monitor::proto::MonitorInfo* monitor_info) {
+  for (const auto& row : rates) {
+    auto* net = monitor_info->add_net_info();
+    net->set_name(row.sample.name);
+    net->set_rcv_rate(row.rates.rcv_kib_per_second);
+    net->set_send_rate(row.rates.snd_kib_per_second);
+    net->set_rcv_packets_rate(row.rates.rcv_packets_per_second);
+    net->set_send_packets_rate(row.rates.snd_packets_per_second);
+    net->set_err_in(row.sample.err_in);
+    net->set_err_out(row.sample.err_out);
+    net->set_drop_in(row.sample.drop_in);
+    net->set_drop_out(row.sample.drop_out);
+    net->set_sample_valid(true);
+  }
+}
+
 bool NetMonitor::Init() {
+  rate_tracker_.Clear();
   std::ifstream file("/proc/net/dev");
   return file.good();
 }
@@ -16,71 +33,31 @@ bool NetMonitor::Init() {
 CollectStatus NetMonitor::UpdateOnce(
     monitor::proto::MonitorInfo* monitor_info) {
   if (!monitor_info) return CollectStatus::kError;
-  std::ifstream file("/proc/net/dev");
-  if (!file.is_open()) return CollectStatus::kError;
-  std::vector<NetRawSample> current;
-  if (!ReadNetDevSnapshot(file, &current)) return CollectStatus::kError;
-  current.erase(std::remove_if(current.begin(), current.end(),
-                              [](const auto& sample) {
-                                return sample.name == "lo";
-                              }),
-                current.end());
-  if (current.empty()) return CollectStatus::kError;
-  const auto now = std::chrono::steady_clock::now();
-
-  bool not_ready = false;
-  struct Report {
-    NetRawSample current;
-    NetInfo previous;
+  const auto fail = [this] {
+    // The identity of devices across an unreadable snapshot is unknown.
+    rate_tracker_.Clear();
+    return CollectStatus::kError;
   };
-  std::vector<Report> report;
-  report.reserve(current.size());
-  for (const auto& sample : current) {
-    auto it = last_net_info_.find(sample.name);
-    if (it == last_net_info_.end()) {
-      not_ready = true;
-      continue;
-    }
-    const auto& previous = it->second.sample;
-    if (sample.rcv_bytes < previous.rcv_bytes ||
-        sample.rcv_packets < previous.rcv_packets ||
-        sample.snd_bytes < previous.snd_bytes ||
-        sample.snd_packets < previous.snd_packets) {
-      not_ready = true;
-    }
-    if (std::chrono::duration<double>(now - it->second.timepoint).count() <=
-        0) {
-      not_ready = true;
-    }
-    report.push_back({sample, it->second});
+  std::ifstream file("/proc/net/dev");
+  if (!file.is_open()) return fail();
+  std::vector<NetRawSample> current;
+  if (!ReadNetDevSnapshot(file, &current)) return fail();
+  const auto now = std::chrono::steady_clock::now();
+  std::vector<detail::NetInterfaceSample> interfaces;
+  interfaces.reserve(current.size());
+  for (auto& sample : current) {
+    if (sample.name == "lo") continue;
+    // Resolve fresh identity each cycle; never carry a baseline across a
+    // known interface deletion/recreation or rename.
+    const auto ifindex = if_nametoindex(sample.name.c_str());
+    if (ifindex == 0) return fail();
+    interfaces.push_back({ifindex, std::move(sample)});
   }
-  for (const auto& sample : current) {
-    last_net_info_[sample.name] = {sample, now};
-  }
-  if (not_ready) return CollectStatus::kNotReady;
-
-  for (const auto& item : report) {
-    const double dt = std::chrono::duration<double>(
-                          now - item.previous.timepoint)
-                          .count();
-    const auto& current_sample = item.current;
-    const auto& previous = item.previous.sample;
-    auto* net = monitor_info->add_net_info();
-    net->set_name(current_sample.name);
-    net->set_rcv_rate((current_sample.rcv_bytes - previous.rcv_bytes) /
-                      1024.0 / dt);
-    net->set_rcv_packets_rate(
-        (current_sample.rcv_packets - previous.rcv_packets) / dt);
-    net->set_send_rate((current_sample.snd_bytes - previous.snd_bytes) /
-                       1024.0 / dt);
-    net->set_send_packets_rate(
-        (current_sample.snd_packets - previous.snd_packets) / dt);
-    net->set_err_in(current_sample.err_in);
-    net->set_err_out(current_sample.err_out);
-    net->set_drop_in(current_sample.drop_in);
-    net->set_drop_out(current_sample.drop_out);
-    net->set_sample_valid(true);
-  }
+  std::vector<detail::NetRateSample> rates;
+  const auto status = rate_tracker_.Update(interfaces, now, &rates);
+  if (status == detail::NetRateStatus::kError) return fail();
+  if (status == detail::NetRateStatus::kNotReady) return CollectStatus::kNotReady;
+  AppendNetworkRates(rates, monitor_info);
   return CollectStatus::kOk;
 }
 

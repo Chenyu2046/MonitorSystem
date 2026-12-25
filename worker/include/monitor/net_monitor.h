@@ -15,31 +15,30 @@
 #include <unordered_map>
 
 #include "monitor/monitor_inter.h"
-#include "monitor/detail/net_dev_snapshot.h"
+#include "monitor/detail/network_rate_tracker.h"
 #include "monitor_info.pb.h"
 
 namespace monitor {
 /**
  * @brief 维护网卡上一轮网络累计计数，用于计算接口速率。
  */
-class NetMonitor : public MonitorInter {
-  struct NetInfo {
-    NetRawSample sample;
-    std::chrono::steady_clock::time_point timepoint;
-  };
+// Both ordinary network sources publish the same units/packet-rate fields.
+void AppendNetworkRates(const std::vector<detail::NetRateSample>& rates,
+                        monitor::proto::MonitorInfo* monitor_info);
 
+class NetMonitor : public MonitorInter {
  public:
-  NetMonitor() {}
+  NetMonitor() = default;
   bool Init() override;
   /**
    * @brief 读取 /proc/net/dev 并填充每个接口的包/字节速率及错误计数。
-   * @sideeffect 更新 last_net_info_；首次采集的速率为零。
+   * @sideeffect 首次、新网卡或重置后的累计值只建立基线，不伪造零速率。
    */
   CollectStatus UpdateOnce(monitor::proto::MonitorInfo* monitor_info) override;
-  void Stop() override {}
+  void Stop() override { rate_tracker_.Clear(); }
 
  private:
-  std::unordered_map<std::string, NetInfo> last_net_info_;
+  detail::NetworkRateTracker rate_tracker_;
 };
 
 }  // namespace monitor
