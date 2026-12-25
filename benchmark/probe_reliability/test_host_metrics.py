@@ -4,7 +4,7 @@ import tempfile
 import time
 import unittest
 
-from host_metrics import HostUnavailable, delta, parse_stat, snapshot
+from host_metrics import HostUnavailable, HostWindowTracker, delta, parse_stat, snapshot
 import proc_metrics
 
 
@@ -78,6 +78,37 @@ class HostMetricTests(unittest.TestCase):
         b = parse_stat(text(after, [(0, after)]), 2)
         with self.assertRaisesRegex(HostUnavailable, "inconsistent_guest_cpu_accounting"):
             delta(a, b, 100)
+
+    def test_context_tracker_restarts_after_failed_read_without_spanning_gap(self):
+        def record(t, counter):
+            values = [counter]*10
+            return parse_stat(text(values, [(0, values)]), t)
+        values = iter([record(0, 1), HostUnavailable("proc_stat_unreadable"),
+                       record(2_000_000_000, 3), record(3_000_000_000, 4)])
+        def reader():
+            result = next(values)
+            if isinstance(result, HostUnavailable):
+                raise result
+            return result
+        track = HostWindowTracker(0, 0, 4_000_000_000, reader=reader)
+        for _ in range(2):
+            result = track.sample()
+            self.assertEqual(result, {"status":"unavailable", "source":"proc_stat", "reason":"proc_stat_unreadable"})
+        result = track.sample()
+        self.assertEqual((result["status"], result["window_s"], result["elapsed_s"]), ("ok", 1, 3))
+        self.assertEqual(result["delta_ticks"]["user"], 1)
+
+    def test_context_tracker_does_not_cross_phase_or_fabricate_short_window(self):
+        def record(t, counter):
+            values = [counter]*10
+            return parse_stat(text(values, [(0, values)]), t)
+        for phase_start, phase_end, a, b, code in (
+            (1, 3_000_000_000, 0, 1_000_000_000, "host_window_crosses_phase_boundary"),
+            (0, 1_000_000_000, 0, 1_000_000_001, "host_window_crosses_phase_boundary"),
+            (0, 1_000_000_000, 0, 1, "irregular_host_observation_window")):
+            sequence = iter([record(a,1),record(b,2)])
+            result = HostWindowTracker(0, phase_start, phase_end, reader=lambda: next(sequence)).sample()
+            self.assertEqual(result, {"status":"unavailable", "source":"proc_stat", "reason":code})
 
     def test_unreadable_stat_is_explicit(self):
         with tempfile.TemporaryDirectory() as directory:

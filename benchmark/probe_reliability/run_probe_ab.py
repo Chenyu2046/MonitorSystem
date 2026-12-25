@@ -10,6 +10,7 @@ import time
 
 from arm_validation import reasons
 from cpu_load import CpuLoad
+from host_metrics import HostWindowTracker
 from owned_process import ManagedProcess
 from proc_metrics import delta, snapshot
 from protocol import artifact_hashes, base_environment, environment, parse_args, protocol_for, worker_environment
@@ -142,6 +143,7 @@ def sample_phase(arm, name, worker, manager, origin, start_ns, end_ns, load=None
     ensure_alive(worker, manager)
     previous = snapshot(worker.pid)
     previous_load = load.counters() if load is not None else []
+    host_tracker = HostWindowTracker(origin, start_ns, end_ns, cadence_s)
     cadence_ns = int(cadence_s * 1e9)
     next_ns = start_ns + cadence_ns
     # Exclude boundary-crossing samples and allow a short scheduling guard
@@ -167,6 +169,9 @@ def sample_phase(arm, name, worker, manager, origin, start_ns, end_ns, load=None
                                                 "elapsed_s": elapsed(origin, b.timestamp_ns)})
                 row["workload_cpu_percent_one_core"] += metrics["cpu_percent_one_core"]
             previous_load = current_load
+        # Host context is deliberately supplementary: an unavailable /proc/stat
+        # window is explicit and never substitutes for measured Worker CPU/RSS.
+        row["host_cpu"] = host_tracker.sample()
         arm["samples"].append(row)
         previous = current
         next_ns += cadence_ns

@@ -123,3 +123,44 @@ def delta(previous, current, ticks_per_second=None):
             "iowait_percent", "steal_percent", "busy_percent_one_core", "capacity_cpu_equivalents")):
         raise HostUnavailable("nonfinite_host_cpu_metric")
     return result
+
+
+def unavailable(reason):
+    return {"status": "unavailable", "source": "proc_stat", "reason": reason}
+
+
+class HostWindowTracker:
+    """Context-only sampler that never spans a failed read or phase boundary."""
+
+    def __init__(self, origin_ns, phase_start_ns, phase_end_ns, cadence_s=1, reader=snapshot):
+        self.origin_ns = origin_ns
+        self.phase_start_ns = phase_start_ns
+        self.phase_end_ns = phase_end_ns
+        self.cadence_s = cadence_s
+        self.reader = reader
+        self.previous, self.previous_error = self._read()
+
+    def _read(self):
+        try:
+            return self.reader(), None
+        except HostUnavailable as error:
+            return None, str(error)
+
+    def sample(self):
+        old, old_error = self.previous, self.previous_error
+        current, error = self._read()
+        self.previous, self.previous_error = current, error
+        if error is not None:
+            return unavailable(error)
+        if old is None:
+            return unavailable(old_error or "host_baseline_unavailable")
+        if old.timestamp_ns < self.phase_start_ns or current.timestamp_ns > self.phase_end_ns:
+            return unavailable("host_window_crosses_phase_boundary")
+        try:
+            result = delta(old, current)
+        except HostUnavailable as exc:
+            return unavailable(str(exc))
+        if not .5 * self.cadence_s <= result["window_s"] <= 2 * self.cadence_s:
+            return unavailable("irregular_host_observation_window")
+        result["elapsed_s"] = (current.timestamp_ns - self.origin_ns) / 1e9
+        return result
