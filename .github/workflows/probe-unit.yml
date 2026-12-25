@@ -42,3 +42,37 @@ jobs:
           cmake --build build-check --parallel 2
       - name: Run assertion-enabled CTest suite
         run: ctest --test-dir build-check --output-on-failure --no-tests=error
+  runtime_sanitizers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [address, undefined]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install nonprivileged test dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config libgrpc++-dev \
+            libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
+      - name: Build targeted ownership, aggregation and diagnosis tests
+        run: |
+          cmake -S . -B build-sanitized -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DSANITIZER=${{ matrix.sanitizer }} -DENABLE_EBPF=OFF \
+            -DENABLE_MYSQL=OFF -DBUILD_BENCHMARK=OFF -DBUILD_TESTING=ON
+          cmake --build build-sanitized --parallel 2 --target \
+            diagnostics_test probe_lifecycle_test probe_map_traversal_test \
+            observability_state_regression_test tc_filter_registry_test \
+            bpf_counter_contract_test bpf_block_io_contract_test \
+            cpu_stat_monitor_test collector_contract_test manager_diagnostics_test
+      - name: Run targeted tests with sanitizer errors fatal
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          ctest --test-dir build-sanitized --output-on-failure --no-tests=error \
+            -R '^(diagnostics_test|probe_lifecycle_test|probe_map_traversal_test|observability_state_regression_test|tc_filter_registry_test|bpf_counter_contract_test|bpf_block_io_contract_test|cpu_stat_monitor_test|collector_contract_test|manager_diagnostics_test)$'
