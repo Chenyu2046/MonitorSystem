@@ -270,5 +270,61 @@ class LifecycleTests(unittest.TestCase):
             report.validate_lifecycle(arm, arm["phase_boundaries_s"])
 
 
+def paired_study():
+    study = empty_study()
+    study["environment"]["bpf_sha256"] = {name: "c"*64 for name in report.BPF_OBJECTS}
+    for number, order in enumerate(study["protocol"]["order"], 1):
+        for mode in order:
+            arm = observed_arm(mode)
+            arm.update(pair=number, worker_exit_code=0, manager_exit_code=0)
+            study["arms"].append(arm)
+    study["complete"] = True
+    return study
+
+
+class PairTests(unittest.TestCase):
+    def test_weighted_cpu_and_nearest_rank(self):
+        rows = [{"window_s": 1, "value": 10}, {"window_s": 2, "value": 40}]
+        self.assertEqual(report.weighted_average(rows, "value"), 30)
+        self.assertEqual(report.percentile95(list(range(1, 21))), 19)
+
+    def test_valid_pairs_keep_independent_deltas_and_duty_cycle(self):
+        data = paired_study()
+        result = report.verify_and_summarize(data)
+        self.assertEqual(result["accepted_pairs"], [1, 2])
+        self.assertEqual(result["comparison_status"], "insufficient_complete_pairs")
+        idle = result["paired_summary"]["idle"]
+        self.assertEqual(idle["worker_cpu_mean_one_core_pct"]["median"], 0)
+        self.assertEqual(idle["active_probe_fraction"]["paired_deltas"], [-1, -1])
+
+    def test_low_exposure_and_bad_pair_do_not_enter_summary(self):
+        data = paired_study()
+        for row in data["arms"][0]["samples"]:
+            if row["phase"] == "load":
+                row["workload_cpu_percent_one_core"] = 0
+        result = report.verify_and_summarize(data)
+        self.assertEqual(result["accepted_pairs"], [2])
+        self.assertIn("load exposure", result["arms"][0]["reasons"][0])
+
+    def test_load_mismatch_excludes_pair(self):
+        data = paired_study()
+        for row in data["arms"][0]["samples"]:
+            if row["phase"] == "load":
+                row["workload_cpu_percent_one_core"] = 55
+        result = report.verify_and_summarize(data)
+        self.assertEqual(result["accepted_pairs"], [2])
+        self.assertIn("imbalance", result["pairs"][0]["reasons"][0])
+
+    def test_incomplete_and_runner_failures_not_promoted(self):
+        data = paired_study()
+        del data["arms"][2:]
+        data["complete"] = False
+        data["arms"][1].update(valid=False, invalid_reasons=["no BPF access"])
+        result = report.verify_and_summarize(data)
+        self.assertEqual(result["accepted_pairs"], [])
+        self.assertEqual(result["paired_summary"], {})
+        self.assertIn("no BPF access", result["pairs"][0]["reasons"][0])
+
+
 if __name__ == "__main__":
     unittest.main()

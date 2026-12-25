@@ -9,6 +9,7 @@ import argparse
 import json
 import math
 import re
+import statistics
 from pathlib import Path
 
 MODES = ("adaptive", "always-on")
@@ -427,3 +428,156 @@ def validate_lifecycle(arm, boundaries):
         require(active_now == frozenset(row["attached"]),
                 f"sample {row['sample_sequence']}: lifecycle and snapshot disagree")
     return counts
+
+
+def weighted_average(rows, metric):
+    total = sum(row["window_s"] for row in rows)
+    return sum(row[metric] * row["window_s"] for row in rows) / total
+
+
+def percentile95(values):
+    """Nearest rank, no interpolation; report per arm, not pooled windows."""
+    ordered = sorted(values)
+    return ordered[math.ceil(.95 * len(ordered)) - 1]
+
+
+def active_probe_seconds(arm, phase, boundaries):
+    begin, end = boundaries[phase]
+    starts = {}
+    seconds = {probe: 0.0 for probe in sorted(PROBES)}
+    for event in arm["lifecycle"]:
+        probe, elapsed = event["probe"], event["elapsed_s"]
+        if event["event"] == "attached":
+            starts[probe] = elapsed
+        elif event["event"] == "detached":
+            since = starts.pop(probe)
+            seconds[probe] += max(0.0, min(end, elapsed) - max(begin, since))
+    return seconds
+
+
+def arm_metrics(arm, samples, boundaries):
+    data = {}
+    for phase, rows in samples.items():
+        seconds = active_probe_seconds(arm, phase, boundaries)
+        duration = boundaries[phase][1] - boundaries[phase][0]
+        data[phase] = {
+            "samples": len(rows), "covered_seconds": sum(row["window_s"] for row in rows),
+            "phase_seconds": duration,
+            "worker_cpu_mean_one_core_pct": weighted_average(rows, "cpu_percent_one_core"),
+            "worker_cpu_p95_one_core_pct": percentile95([row["cpu_percent_one_core"] for row in rows]),
+            "rss_mean_mib": statistics.mean(row["rss_mib"] for row in rows),
+            "rss_p95_mib": percentile95([row["rss_mib"] for row in rows]),
+            "workload_cpu_mean_one_core_pct": weighted_average(rows, "workload_cpu_percent_one_core"),
+            "active_probe_seconds": seconds,
+            "active_probe_fraction": sum(seconds.values()) / (len(PROBES)*duration),
+        }
+    return data
+
+
+def evaluate_arm(arm, evidence):
+    result = {"pair": arm["pair"], "mode": arm["mode"],
+              "runner_valid": arm["valid"], "accepted": False,
+              "reasons": list(arm["invalid_reasons"])}
+    if not arm["valid"]:
+        if not result["reasons"]:
+            result["reasons"].append("runner marked arm invalid without reason")
+        return result
+    try:
+        require(arm.get("measurement_source") == "procfs", "arm lacks procfs evidence")
+        require(arm.get("worker_exit_code") == 0 and arm.get("manager_exit_code") == 0,
+                "Worker/Manager did not shut down cleanly")
+        env = evidence["environment"]
+        require(set(BPF_OBJECTS) <= set(env["bpf_sha256"]),
+                "standard BPF object fingerprints missing")
+        startup = validate_startup(arm)
+        boundaries = phase_boundaries(arm, evidence["protocol"])
+        samples = sample_rows(arm, evidence["protocol"], env, boundaries)
+        observations = validate_observations(arm, boundaries)
+        stats = validate_lifecycle(arm, boundaries)
+        rpc_count = validate_rpc(arm, boundaries, arm["observations"])
+        metrics = arm_metrics(arm, samples, boundaries)
+        # The workload children must actually receive CPU service. A nominal
+        # 'stress running' flag alone cannot prove a usable exposure.
+        workers = evidence["protocol"]["cpu_workers"]
+        require(metrics["load"]["workload_cpu_mean_one_core_pct"] >= 50 * workers,
+                "insufficient verified CPU load exposure (<50% one-core per worker)")
+    except EvidenceError as error:
+        result["reasons"].append(f"independent verifier: {error}")
+        return result
+    result.update(accepted=True, startup_intervals_ms=list(startup), metrics=metrics,
+                  lifecycle=stats, successful_rpc_sequences=rpc_count,
+                  observed_samples={phase: len(rows) for phase, rows in observations.items()})
+    return result
+
+
+PAIR_METRICS = ("worker_cpu_mean_one_core_pct", "worker_cpu_p95_one_core_pct",
+                "rss_mean_mib", "rss_p95_mib", "active_probe_fraction",
+                "workload_cpu_mean_one_core_pct")
+
+
+def paired_results(evidence, evaluated):
+    pairs = []
+    for pair in range(1, evidence["protocol"]["pairs"] + 1):
+        members = {arm["mode"]: arm for arm in evaluated if arm["pair"] == pair}
+        item = {"pair": pair, "accepted": False, "reasons": []}
+        for mode in MODES:
+            if mode not in members:
+                item["reasons"].append(f"{mode}: missing")
+            elif not members[mode]["accepted"]:
+                item["reasons"].extend(f"{mode}: {reason}" for reason in members[mode]["reasons"])
+        if not item["reasons"]:
+            adaptive, always = [members[mode] for mode in MODES]
+            if adaptive["startup_intervals_ms"] != always["startup_intervals_ms"]:
+                item["reasons"].append("Worker sampling intervals differ between arms")
+            load_a, load_b = [arm["metrics"]["load"]["workload_cpu_mean_one_core_pct"]
+                              for arm in (adaptive, always)]
+            if abs(load_a - load_b) > 20*evidence["protocol"]["cpu_workers"]:
+                item["reasons"].append("load CPU exposure imbalance >20 percentage points per worker")
+            if not item["reasons"]:
+                item["accepted"] = True
+                item["adaptive_minus_always_on"] = {
+                    phase: {metric: adaptive["metrics"][phase][metric] -
+                            always["metrics"][phase][metric] for metric in PAIR_METRICS}
+                    for phase in MEASURED_PHASES}
+        pairs.append(item)
+    return pairs
+
+
+def summarize_pairs(pairs):
+    accepted = [item for item in pairs if item["accepted"]]
+    summary = {}
+    if not accepted:
+        return summary
+    for phase in MEASURED_PHASES:
+        summary[phase] = {}
+        for metric in PAIR_METRICS:
+            deltas = [item["adaptive_minus_always_on"][phase][metric] for item in accepted]
+            summary[phase][metric] = {
+                "paired_deltas": deltas, "median": statistics.median(deltas),
+                "min": min(deltas), "max": max(deltas),
+                "negative_pairs": sum(delta < 0 for delta in deltas),
+            }
+    return summary
+
+
+def verify_and_summarize(evidence):
+    validate_header(evidence)
+    validate_arm_order(evidence)
+    evaluated = [evaluate_arm(arm, evidence) for arm in evidence["arms"]]
+    pairs = paired_results(evidence, evaluated)
+    accepted = [item["pair"] for item in pairs if item["accepted"]]
+    # Small paired runs can characterize this laboratory host, not prove a
+    # universal savings claim. Keep raw differences and excluded pairs.
+    return {"schema_version": 1, "source_kind": evidence["evidence_kind"],
+            "study_complete": evidence["complete"],
+            "planned_pairs": evidence["protocol"]["pairs"],
+            "accepted_pairs": accepted,
+            "comparison_status": ("valid_paired_description" if evidence["complete"] and
+                                  len(accepted) == evidence["protocol"]["pairs"] and
+                                  len(accepted) >= 3 else "insufficient_complete_pairs"),
+            "environment": evidence["environment"], "protocol": evidence["protocol"],
+            "arms": evaluated, "pairs": pairs,
+            "paired_summary": summarize_pairs(pairs),
+            "interpretation": "Adaptive minus always-on, negative means lower for this metric. "
+                              "Each pair is one replicate, not each process sample. "
+                              "No cross-host or production inference."}
