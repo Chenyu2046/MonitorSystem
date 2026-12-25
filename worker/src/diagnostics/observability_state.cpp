@@ -90,6 +90,9 @@ bool ObservabilityStateMachine::Update(const AnomalyResult& result,
       // 之后重新累计，避免把旧 episode 的样本直接延续到下一次诊断。
       const auto cooldown = std::chrono::seconds(config_.cooldown_sec);
       if (RecoveryConfirmed(result)) {
+        // Recovery interrupts any escalation streak accumulated since the
+        // cooldown deadline, not just the streak before that deadline.
+        diagnostic_samples_ = 0;
         if (now - cooldown_started_ >= cooldown &&
             recovery_samples_ >= config_.anomaly_exit_count) {
           Enter(ObservabilityState::kNormal, now);

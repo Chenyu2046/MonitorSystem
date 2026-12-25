@@ -53,9 +53,40 @@ void TestRecoveryInterruptsSuspectEscalation() {
   CheckState(machine, State::kDiagnostic,
              "two fresh consecutive diagnostic samples escalate");
 }
+void TestRecoveryInterruptsCooldownEscalation() {
+  ObservabilityConfig config;
+  config.cooldown_sec = 3;
+  Machine machine(config);
+  const Machine::Clock::time_point start{};
+
+  for (int sec = 0; sec < 4; ++sec) {
+    machine.Update(Score(1.0), start + std::chrono::seconds(sec));
+  }
+  CheckState(machine, State::kDiagnostic, "diagnostic entered");
+  for (int sec = 4; sec <= 6; ++sec) {
+    machine.Update(Score(config.recovery_score),
+                   start + std::chrono::seconds(sec));
+  }
+  CheckState(machine, State::kCooldown, "cooldown entered");
+
+  // A sustained high score before the dwell expires must not count.
+  machine.Update(Score(1.0), start + 7s);
+  machine.Update(Score(1.0), start + 8s);
+  machine.Update(Score(1.0), start + 9s);
+  CheckState(machine, State::kCooldown, "first post-dwell high sample");
+
+  machine.Update(Score(config.recovery_score), start + 10s);
+  machine.Update(Score(1.0), start + 11s);
+  CheckState(machine, State::kCooldown,
+             "low sample interrupts post-dwell diagnostic streak");
+  machine.Update(Score(1.0), start + 12s);
+  CheckState(machine, State::kDiagnostic,
+             "fresh post-dwell high samples escalate");
+}
 }  // namespace
 
 int main() {
   TestRecoveryInterruptsSuspectEscalation();
+  TestRecoveryInterruptsCooldownEscalation();
   std::cout << "observability state regression cases passed\n";
 }
