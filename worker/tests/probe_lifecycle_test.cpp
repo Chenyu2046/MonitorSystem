@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 
 using namespace monitor::diagnostics;
@@ -292,6 +293,44 @@ void TestUnavailableBackend() {
   REQUIRE(c.Status(ProbeKind::kTcp).snapshot_error == 0);
 }
 
+void TestLifecycleLogClockAndOrdering() {
+  const auto t = Clock::time_point{} + 100s;
+  auto calls = std::make_shared<Calls>();
+  std::ostringstream output;
+  auto* saved = std::cout.rdbuf(output.rdbuf());
+  {
+    ProbeController c({}, 49, 5, DiagnosticProbeMode::kAdaptive, false, true,
+                      std::make_unique<FakeBackend>(calls));
+    REQUIRE(c.Apply(State::kSuspect, ProfileType::kOnCpu, t));
+    REQUIRE(c.Apply(State::kDiagnostic, ProfileType::kOnCpu, t + 1s));
+    c.Reset();
+  }
+  std::cout.rdbuf(saved);
+  std::istringstream input(output.str());
+  std::string line;
+  std::uint64_t last = 0;
+  const char* expected[] = {"probe=TCP event=attached",
+                            "probe=BLOCK_IO event=attached",
+                            "probe=SCHEDULER event=attached",
+                            "probe=TCP event=detached",
+                            "probe=BLOCK_IO event=detached",
+                            "probe=SCHEDULER event=detached"};
+  std::size_t n = 0;
+  while (std::getline(input, line)) {
+    REQUIRE(n < std::size(expected));
+    REQUIRE(line.find("[KernScopeProbe] timestamp_ms=") == 0);
+    REQUIRE(line.find("mode=adaptive") != std::string::npos);
+    REQUIRE(line.find(expected[n++]) != std::string::npos);
+    REQUIRE(line.find("error=0") != std::string::npos);
+    const auto pos = line.find("monotonic_ns=");
+    REQUIRE(pos != std::string::npos);
+    const auto now = std::stoull(line.substr(pos + 13));
+    REQUIRE(now >= last);
+    last = now;
+  }
+  REQUIRE(n == std::size(expected));
+}
+
 }  // namespace
 
 int main() {
@@ -301,5 +340,6 @@ int main() {
   TestAlwaysOnAndStackGate();
   TestSnapshotFailureAtomicity();
   TestUnavailableBackend();
+  TestLifecycleLogClockAndOrdering();
   std::cout << "PASS deterministic probe reconciliation tests (fake backend, no kernel measurements)\n";
 }

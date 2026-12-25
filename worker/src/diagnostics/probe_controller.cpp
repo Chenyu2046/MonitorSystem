@@ -819,12 +819,15 @@ void ProbeController::LogLifecycle(ProbeKind kind, std::string_view event,
       "TCP", "BLOCK_IO", "SCHEDULER", "ONCPU", "OFFCPU"};
   const auto timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count();
+  const auto monotonic_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          ProfileSession::Clock::now().time_since_epoch()).count();
   std::ostringstream out;
   out << "[KernScopeProbe] timestamp_ms=" << timestamp_ms
       << " mode="
       << (mode_ == DiagnosticProbeMode::kAlwaysOn ? "always-on" : "adaptive")
       << " probe=" << kProbeNames[Index(kind)] << " event=" << event
-      << " error=" << error << '\n';
+      << " error=" << error << " monotonic_ns=" << monotonic_ns << '\n';
   std::cout << out.str() << std::flush;
 }
 
