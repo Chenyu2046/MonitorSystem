@@ -3,6 +3,7 @@
 #include "diagnostics/detail/probe_snapshot_math.h"
 #include "diagnostics/detail/probe_snapshot_rank.h"
 #include "diagnostics/detail/probe_percpu_scratch.h"
+#include "diagnostics/detail/probe_map_schema.h"
 
 #include <array>
 #include <cerrno>
@@ -605,6 +606,21 @@ void TestPerCpuScratchBounds() {
   REQUIRE(AllocatePerCpuScratch<std::uint64_t>(1, nullptr) == -EINVAL);
 }
 
+void TestMapSchemaFailClosed() {
+  using namespace monitor::diagnostics::detail;
+  const ProbeMapSchema expected{7, 16, 8, 4096};
+  REQUIRE(ValidateProbeMapSchema(expected, expected) == 0);
+  REQUIRE(ValidateProbeMapSchema(expected, {7, 16, 8, 2048}) == 0);
+  REQUIRE(ValidateProbeMapSchema(expected, {8, 16, 8, 4096}) == -EPROTO);
+  REQUIRE(ValidateProbeMapSchema(expected, {7, 8, 8, 4096}) == -EPROTO);
+  REQUIRE(ValidateProbeMapSchema(expected, {7, 16, 4, 4096}) == -EPROTO);
+  REQUIRE(ValidateProbeMapSchema(expected, {7, 16, 8, 0}) == -E2BIG);
+  REQUIRE(ValidateProbeMapSchema(expected, {7, 16, 8, 4097}) == -E2BIG);
+  REQUIRE(SameProbeMapSchema(expected, expected));
+  REQUIRE(!SameProbeMapSchema(expected, {7, 16, 8, 4095}));
+  REQUIRE(!SameProbeMapSchema(expected, {7, 16, 12, 4096}));
+}
+
 }  // namespace
 
 int main() {
@@ -625,5 +641,6 @@ int main() {
   TestSchedulerRankingNoWrapAndStableTop();
   TestBoundedProfileStackMaterialization();
   TestPerCpuScratchBounds();
+  TestMapSchemaFailClosed();
   std::cout << "PASS deterministic probe reconciliation and native error-path tests (no live kernel measurements)\n";
 }

@@ -14,6 +14,7 @@
 #include "diagnostics/detail/probe_snapshot_math.h"
 #include "diagnostics/detail/probe_snapshot_rank.h"
 #include "diagnostics/detail/probe_percpu_scratch.h"
+#include "diagnostics/detail/probe_map_schema.h"
 #include "diagnostics/probe_experiment_log.h"
 
 #include <algorithm>
@@ -173,18 +174,32 @@ struct MapDescriptor {
 int FindTypedMap(const LoadedProbe& loaded, const char* name,
                  bpf_map_type type, std::size_t key_size,
                  std::size_t value_size, std::uint32_t entry_limit,
-                 MapDescriptor* result) {
+                 MapDescriptor* result, bool verify_kernel = false) {
   auto* map = bpf_object__find_map_by_name(loaded.object.get(), name);
   if (!map) return -ENOENT;
   const int fd = bpf_map__fd(map);
   if (fd < 0) return fd;
-  if (bpf_map__type(map) != type || bpf_map__key_size(map) != key_size ||
-      bpf_map__value_size(map) != value_size) {
-    return -EPROTO;
+  const detail::ProbeMapSchema expected{
+      static_cast<std::uint32_t>(type), key_size, value_size, entry_limit};
+  const detail::ProbeMapSchema metadata{
+      static_cast<std::uint32_t>(bpf_map__type(map)), bpf_map__key_size(map),
+      bpf_map__value_size(map), bpf_map__max_entries(map)};
+  const int abi_error = detail::ValidateProbeMapSchema(expected, metadata);
+  if (abi_error) return abi_error;
+  if (verify_kernel) {
+    bpf_map_info info{};
+    std::uint32_t info_size = sizeof(info);
+    errno = 0;
+    const int info_error = CallError(bpf_obj_get_info_by_fd(fd, &info, &info_size));
+    if (info_error) return info_error;
+    if (info_size < offsetof(bpf_map_info, max_entries) + sizeof(info.max_entries)) {
+      return -EPROTO;
+    }
+    const detail::ProbeMapSchema kernel{
+        info.type, info.key_size, info.value_size, info.max_entries};
+    if (!detail::SameProbeMapSchema(metadata, kernel)) return -EPROTO;
   }
-  const auto max_entries = bpf_map__max_entries(map);
-  if (max_entries == 0 || max_entries > entry_limit) return -E2BIG;
-  *result = {fd, max_entries};
+  *result = {fd, metadata.max_entries};
   return 0;
 }
 
@@ -355,6 +370,42 @@ bool AttachOnCpuProgram(bpf_object* object, int sample_hz, LoadedProbe* loaded,
   return true;
 }
 
+int ValidateProbeMaps(const LoadedProbe& loaded, ProbeKind kind) {
+  MapDescriptor map;
+  const auto hash = [&](const char* name, std::size_t key, std::size_t value,
+                        std::uint32_t entry_limit) {
+    return FindTypedMap(loaded, name, BPF_MAP_TYPE_LRU_PERCPU_HASH,
+                        key, value, entry_limit, &map, true);
+  };
+  const auto stack = [&](const char* name) {
+    return FindTypedMap(loaded, name, BPF_MAP_TYPE_STACK_TRACE,
+                        sizeof(std::uint32_t),
+                        sizeof(std::uint64_t) * kMaxProfileStackDepth,
+                        16384, &map, true);
+  };
+  switch (kind) {
+    case ProbeKind::kTcp:
+      return hash("tcp_diag_map", sizeof(TcpKey), sizeof(TcpValue), 1024);
+    case ProbeKind::kBlockIo:
+      return FindTypedMap(loaded, "block_io_stats_map", BPF_MAP_TYPE_PERCPU_ARRAY,
+                          sizeof(std::uint32_t), sizeof(BlockValue), 1, &map, true);
+    case ProbeKind::kScheduler:
+      return hash("sched_stats_map", sizeof(std::uint32_t),
+                  sizeof(SchedulerValue), 4096);
+    case ProbeKind::kOnCpuProfile: {
+      const int error = stack("oncpu_stack_traces");
+      return error ? error : hash("oncpu_stack_counts", sizeof(OnCpuKey),
+                                  sizeof(OnCpuValue), 4096);
+    }
+    case ProbeKind::kOffCpuProfile: {
+      const int error = stack("offcpu_stack_traces");
+      return error ? error : hash("offcpu_aggregate", sizeof(OffCpuKey),
+                                  sizeof(OffCpuValue), 8192);
+    }
+  }
+  return -EINVAL;
+}
+
 bool LoadProbe(const std::string& object_dir, ProbeKind kind, int sample_hz,
                LoadedProbe* loaded, int* error) {
   const std::string path = object_dir + "/" + ObjectName(kind);
@@ -371,6 +422,15 @@ bool LoadProbe(const std::string& object_dir, ProbeKind kind, int sample_hz,
   const int load_error = CallError(bpf_object__load(staged.object.get()));
   if (load_error) {
     if (error) *error = load_error;
+    return false;
+  }
+
+  // Never advertise an attached/ready diagnostic object whose expected
+  // maps cannot produce ABI-compatible snapshots. Check kernel map info
+  // only during setup to keep routine sampling off the extra syscall path.
+  const int schema_error = ValidateProbeMaps(staged, kind);
+  if (schema_error) {
+    if (error) *error = schema_error;
     return false;
   }
 
