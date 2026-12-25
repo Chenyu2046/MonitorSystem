@@ -1,0 +1,93 @@
+name: KernScope isolated live probe evidence
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'worker/**'
+      - 'proto/**'
+      - 'benchmark/probe_reliability/**'
+      - '.github/workflows/probe-live.yml'
+permissions:
+  contents: read
+concurrency:
+  group: probe-live-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  live:
+    # A privileged integration test must not execute a fork's code.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install kernel and userspace build prerequisites
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends \
+            build-essential clang-18 cmake ninja-build pkg-config kmod iproute2 \
+            libbpf-dev libelf-dev zlib1g-dev libgrpc++-dev libprotobuf-dev \
+            protobuf-compiler protobuf-compiler-grpc
+          if ! test -r "/lib/modules/$(uname -r)/build/Makefile"; then
+            sudo apt-get install -y "linux-headers-$(uname -r)"
+          fi
+          if ! command -v bpftool >/dev/null || ! bpftool version; then
+            sudo apt-get install -y "linux-tools-$(uname -r)"
+          fi
+          test -r /sys/kernel/btf/vmlinux
+      - name: Build same-revision Worker, Manager, actual BPF programs and kernel modules
+        env:
+          CLANG: clang-18
+        run: |
+          bpftool btf dump file /sys/kernel/btf/vmlinux format c > worker/src/ebpf/vmlinux.h
+          cmake -S . -B build-live -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_EBPF=ON -DENABLE_MYSQL=OFF -DBUILD_MANAGER=ON \
+            -DBUILD_BENCHMARK=OFF -DBUILD_TESTING=ON
+          cmake --build build-live --target worker manager probe_lifecycle_test probe_reconcile_live --parallel 2
+          make -C worker/src/kmod -j2
+          ctest --test-dir build-live -R '^probe_lifecycle_test$' --output-on-failure --no-tests=error
+      - name: Verify real privileged attach and detach on this disposable runner
+        run: |
+          sudo -n build-live/worker/probe_reconcile_live "$PWD/worker/src/ebpf/.output" fixed
+      - name: Collect matched live CPU and RSS evidence in isolated network namespace
+        run: |
+          sudo -n insmod worker/src/kmod/softirq_collector.ko
+          sudo -n insmod worker/src/kmod/cpu_stat_collector.ko
+          sudo -n udevadm settle --timeout=10
+          test -c /dev/cpu_stat_monitor
+          test -c /dev/cpu_softirq_monitor
+          sudo -n ip netns add kernscope-probe-lab
+          sudo -n ip -n kernscope-probe-lab link set lo up
+          sudo -n ip -n kernscope-probe-lab link add probe-test0 type dummy
+          sudo -n ip -n kernscope-probe-lab link set probe-test0 up
+          sudo -n ip netns exec kernscope-probe-lab python3 benchmark/probe_reliability/run_probe_ab.py \
+            --lab --manager-memory-only --worker "$PWD/build-live/worker/worker" \
+            --manager "$PWD/build-live/manager/manager" --bpf-dir "$PWD/worker/src/ebpf/.output" \
+            --source-revision "$(git rev-parse HEAD)" --out "$RUNNER_TEMP/probe-live" \
+            --pairs 3 --cpu-workers 1 --warmup 10 --idle 20 --load 30 --recovery 45
+      - name: Independently verify and publish only structured evidence
+        if: always()
+        run: |
+          evidence="$RUNNER_TEMP/probe-live/result.json"
+          if ! sudo -n test -f "$evidence"; then
+            echo "Live experiment did not reach evidence creation." >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/probe-publish"
+          sudo -n cat "$evidence" > "$RUNNER_TEMP/probe-publish/result.json"
+          python3 benchmark/probe_reliability/report.py "$RUNNER_TEMP/probe-publish/result.json" \
+            --output "$RUNNER_TEMP/probe-publish/verified.json" \
+            --markdown "$RUNNER_TEMP/probe-publish/summary.md"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kernscope-structured-probe-evidence
+          path: ${{ runner.temp }}/probe-publish/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Clean up this runner's test namespace and kernel modules
+        if: always()
+        run: |
+          sudo -n ip netns del kernscope-probe-lab 2>/dev/null || true
+          sudo -n rmmod cpu_stat_collector softirq_collector 2>/dev/null || true
