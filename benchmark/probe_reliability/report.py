@@ -16,6 +16,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from report_host import host_context, paired_context, summarize_context_pairs
+
 MODES = ("adaptive", "always-on")
 PHASES = ("warmup", "idle", "load", "recovery")
 MEASURED_PHASES = PHASES[1:]
@@ -638,6 +640,7 @@ def evaluate_arm(arm, evidence):
                                 for row in arm["rpc"])
                        for phase in MEASURED_PHASES}
     result.update(accepted=True, startup_intervals_ms=list(startup), metrics=metrics,
+                  host_context=host_context(arm, env, evidence["protocol"]),
                   same_phase_rpc_counts=same_phase_acks,
                   lifecycle=stats, successful_rpc_sequences=rpc_count,
                   observed_samples={phase: len(rows) for phase, rows in observations.items()})
@@ -674,6 +677,7 @@ def paired_results(evidence, evaluated):
                 item["reasons"].append("load CPU exposure imbalance >20 percentage points per worker")
             if not item["reasons"]:
                 item["accepted"] = True
+                item["host_context"] = paired_context(adaptive["host_context"], always["host_context"])
                 item["adaptive_minus_always_on"] = {
                     phase: {metric: adaptive["metrics"][phase][metric] -
                             always["metrics"][phase][metric] for metric in PAIR_METRICS}
@@ -724,6 +728,7 @@ def verify_and_summarize(evidence):
             "environment": evidence["environment"], "protocol": evidence["protocol"],
             "arms": evaluated, "pairs": pairs,
             "paired_summary": summarize_pairs(pairs),
+            "paired_host_summary": summarize_context_pairs(pairs),
             "interpretation": "Adaptive minus always-on, negative means lower for this metric. "
                               "Each pair is one replicate, not each process sample. "
                               "No cross-host or production inference."}
@@ -756,6 +761,21 @@ def markdown_summary(result):
                 lines.append(f"| {phase} | {metric} | {stats['median']:.4f} | "
                              f"{stats['min']:.4f} to {stats['max']:.4f} | "
                              f"{stats['negative_pairs']} |")
+    host = result["paired_host_summary"]
+    lines += ["", "## Visible host CPU context (supplementary)", ""]
+    if host:
+        lines.append(f"Host context accepted in {len(host['accepted_pairs'])} matched pairs.")
+        lines += ["", "| Phase | Host busy mean delta (pp) | Host iowait mean delta (pp) | Host steal mean delta (pp) |",
+                  "|---|---:|---:|---:|"]
+        for phase, values in host["phases"].items():
+            lines.append(f"| {phase} | {values['host_busy_mean_pct']['median']:.4f} | "
+                         f"{values['host_iowait_mean_pct']['median']:.4f} | "
+                         f"{values['host_steal_mean_pct']['median']:.4f} |")
+        lines.append("These contextual differences include other processes and kernel activity; "
+                     "they do not isolate BPF overhead.")
+    else:
+        lines.append("No matched host CPU context with independently verified coverage. "
+                     "Worker-only metrics are not total host CPU cost.")
     if result["preflight_blockers"]:
         lines += ["", "## Preflight blockers", ""]
         lines += ["- " + item.replace("\n", " ").replace("<", "&lt;")

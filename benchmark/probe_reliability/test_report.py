@@ -505,5 +505,35 @@ class CoverageTests(unittest.TestCase):
             self.assertIn("coverage", result["arms"][0]["reasons"][0])
 
 
+class HostPairIntegrationTests(unittest.TestCase):
+    def test_optional_host_context_does_not_invalidate_worker_pair(self):
+        result = report.verify_and_summarize(paired_study())
+        self.assertEqual(result["accepted_pairs"], [1, 2])
+        self.assertEqual(result["paired_host_summary"], {})
+        self.assertFalse(result["pairs"][0]["host_context"]["accepted"])
+
+    def test_host_context_is_independent_matched_descriptive_pair(self):
+        from test_report_host import fixture_window
+        data = paired_study()
+        data["environment"].update(host_cpu_context_scope="proc_stat_visible_cpu_set",
+                                   host_cpu_online_count=2, cpu_quota_status="unlimited",
+                                   cpu_quota_cores=None)
+        for arm in data["arms"]:
+            for row in arm["samples"]:
+                row["host_cpu"] = fixture_window(row["elapsed_s"])
+        result = report.verify_and_summarize(data)
+        host = result["paired_host_summary"]
+        self.assertEqual(host["accepted_pairs"], [1, 2])
+        self.assertEqual(host["phases"]["idle"]["host_busy_mean_pct"]["median"], 0)
+        self.assertIn("not isolate BPF overhead", report.markdown_summary(result))
+        # A different visible CPU universe may not enter host comparison,
+        # even when each separately has valid Worker measurements.
+        for row in data["arms"][0]["samples"]:
+            row["host_cpu"]["online_cpu_ids"] = [2, 3]
+        result = report.verify_and_summarize(data)
+        self.assertEqual(result["accepted_pairs"], [1, 2])
+        self.assertEqual(result["paired_host_summary"]["accepted_pairs"], [2])
+
+
 if __name__ == "__main__":
     unittest.main()

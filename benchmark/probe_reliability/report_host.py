@@ -166,3 +166,51 @@ def host_context(arm, environment, protocol):
     return {"status": "available", "scope": "proc_stat_visible_cpu_set",
             "online_cpu_ids": list(ids), "metrics": per_phase,
             "interpretation": "All activity visible to procfs; not isolated eBPF or Worker CPU."}
+
+
+HOST_METRICS = ("host_busy_mean_pct", "host_busy_p95_pct", "host_busy_one_core_mean_pct",
+                "host_idle_mean_pct", "host_iowait_mean_pct", "host_steal_mean_pct",
+                "accounted_cpu_capacity_mean")
+
+
+def paired_context(adaptive, always):
+    """Compare only a matched, stable CPU visibility universe."""
+    if adaptive.get("status") != "available" or always.get("status") != "available":
+        return {"accepted": False, "reason": "one or both arms lack verified host CPU context"}
+    if adaptive["online_cpu_ids"] != always["online_cpu_ids"]:
+        return {"accepted": False, "reason": "host visible CPU sets differ between arms"}
+    deltas = {}
+    for phase in PHASES:
+        a, b = adaptive["metrics"][phase], always["metrics"][phase]
+        cap_a, cap_b = a["accounted_cpu_capacity_mean"], b["accounted_cpu_capacity_mean"]
+        # Stable online IDs alone are not enough if procfs accounting capacity
+        # differs materially across the two arms.
+        if abs(cap_a-cap_b) > max(.1, .1*max(cap_a, cap_b)):
+            return {"accepted": False, "reason": f"{phase}: host accounted capacity differs"}
+        deltas[phase] = {metric: a[metric] - b[metric] for metric in HOST_METRICS}
+    return {"accepted": True, "adaptive_minus_always_on": deltas,
+            "interpretation": "Contextual visible-host difference; not isolated BPF CPU overhead."}
+
+
+def summarize_context_pairs(pairs):
+    accepted = [item for item in pairs if item.get("host_context", {}).get("accepted")]
+    if not accepted:
+        return {}
+    return {
+        "accepted_pairs": [item["pair"] for item in accepted],
+        "phases": {
+            phase: {
+                metric: {
+                    "paired_deltas": values,
+                    "median": statistics.median(values),
+                    "min": min(values), "max": max(values),
+                }
+                for metric in HOST_METRICS
+                for values in [[item["host_context"]["adaptive_minus_always_on"][phase][metric]
+                                for item in accepted]]
+            }
+            for phase in PHASES
+        },
+        "interpretation": "Other processes and kernel activity contribute to host CPU context. "
+                          "These are paired descriptions, not causal BPF savings."
+    }
