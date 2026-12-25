@@ -1,0 +1,7 @@
+# Preserve the exact bytes of the hashed experiment evidence and keep the
+# verifier source identity stable on Windows checkouts with autocrlf enabled.
+benchmark/probe_reliability/*.py text eol=lf
+benchmark/probe_reliability/evidence/**/*.json -text
+benchmark/probe_reliability/evidence/**/*.csv -text
+benchmark/probe_reliability/evidence/**/*.md -text
+benchmark/probe_reliability/evidence/**/*.txt -text
