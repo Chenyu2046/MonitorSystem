@@ -302,12 +302,17 @@ def run_study(opts):
                 data["preflight_blockers"].append("binary_or_bpf_artifacts_changed_before_arm")
                 write_checkpoint(opts.out, data)
                 return 2
+            before_hashes = hashes
             arm, interrupted = run_arm(opts, protocol, base, pair, mode)
             hashes, missing = artifact_hashes(opts)
+            arm["artifact_hashes_before"] = before_hashes
+            arm["artifact_hashes_after"] = hashes
             if missing or hashes != original_artifacts:
                 arm["valid"] = False
                 arm["invalid_reasons"].append("binary_or_bpf_artifacts_changed_during_arm")
                 data["preflight_blockers"].append("binary_or_bpf_artifacts_changed_during_arm")
+            if "owned_tc_filter_cleanup_unconfirmed" in arm["invalid_reasons"]:
+                data["preflight_blockers"].append("owned_tc_cleanup_not_proven_after_arm")
             data["arms"].append(arm)
             write_checkpoint(opts.out, data)
             print(f"pair={pair} mode={mode} valid={int(arm['valid'])} reasons={','.join(arm['invalid_reasons'])}", flush=True)

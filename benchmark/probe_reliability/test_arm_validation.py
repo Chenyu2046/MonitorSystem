@@ -81,3 +81,16 @@ class ValidationTests(unittest.TestCase):
         item["phase"] = "load"
         arm["lifecycle"].append(item)
         self.assertIn("always_on_attachment_not_retained", reasons(arm, protocol))
+
+
+    def test_missing_or_uncertain_tc_cleanup_invalidates_arm(self):
+        for events in ([], [{"phase": "shutdown", "status": "unresolved", "remaining": 1}],
+                       [{"phase": "recovery", "status": "clean", "remaining": 0}]):
+            with self.subTest(events=events):
+                arm, protocol = fixture()
+                arm["tc_cleanup"] = events
+                self.assertIn("owned_tc_filter_cleanup_unconfirmed", reasons(arm, protocol))
+
+
+if __name__ == "__main__":
+    unittest.main()
