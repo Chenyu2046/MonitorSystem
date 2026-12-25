@@ -2,6 +2,7 @@
 #include "diagnostics/detail/probe_cpu_list.h"
 #include "diagnostics/detail/probe_snapshot_math.h"
 #include "diagnostics/detail/probe_snapshot_rank.h"
+#include "diagnostics/detail/probe_percpu_scratch.h"
 
 #include <array>
 #include <cerrno>
@@ -583,6 +584,27 @@ void TestBoundedProfileStackMaterialization() {
   REQUIRE(reads == 3 && off_cpu.size() == 20);
 }
 
+void TestPerCpuScratchBounds() {
+  using namespace monitor::diagnostics::detail;
+  REQUIRE(ValidatePerCpuScratch(1, 8) == 0);
+  REQUIRE(ValidatePerCpuScratch(0, 8) == -EINVAL);
+  REQUIRE(ValidatePerCpuScratch(-ENOENT, 8) == -ENOENT);
+  REQUIRE(ValidatePerCpuScratch(1, 7) == -EINVAL);
+  REQUIRE(ValidatePerCpuScratch(1, 0) == -EINVAL);
+  REQUIRE(ValidatePerCpuScratch(static_cast<int>(kMaxProbeCpuSlots), 8) == 0);
+  REQUIRE(ValidatePerCpuScratch(static_cast<int>(kMaxProbeCpuSlots) + 1, 8) == -E2BIG);
+  REQUIRE(ValidatePerCpuScratch(1, kMaxProbeScratchBytes) == 0);
+  REQUIRE(ValidatePerCpuScratch(2, kMaxProbeScratchBytes) == -E2BIG);
+  REQUIRE(ValidatePerCpuScratch(1, std::numeric_limits<std::size_t>::max() - 7) == -E2BIG);
+
+  std::vector<std::uint64_t> slots{42};
+  REQUIRE(AllocatePerCpuScratch(4, &slots) == 0);
+  REQUIRE(slots.size() == 4);
+  REQUIRE(AllocatePerCpuScratch(std::numeric_limits<int>::max(), &slots) == -E2BIG);
+  REQUIRE(slots.size() == 4);  // never allocate a truncated, undersized buffer
+  REQUIRE(AllocatePerCpuScratch<std::uint64_t>(1, nullptr) == -EINVAL);
+}
+
 }  // namespace
 
 int main() {
@@ -602,5 +624,6 @@ int main() {
   TestBlockCounterPlausibility();
   TestSchedulerRankingNoWrapAndStableTop();
   TestBoundedProfileStackMaterialization();
+  TestPerCpuScratchBounds();
   std::cout << "PASS deterministic probe reconciliation and native error-path tests (no live kernel measurements)\n";
 }

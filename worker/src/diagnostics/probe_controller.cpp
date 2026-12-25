@@ -13,6 +13,7 @@
 #include "diagnostics/detail/probe_cpu_list.h"
 #include "diagnostics/detail/probe_snapshot_math.h"
 #include "diagnostics/detail/probe_snapshot_rank.h"
+#include "diagnostics/detail/probe_percpu_scratch.h"
 #include "diagnostics/probe_experiment_log.h"
 
 #include <algorithm>
@@ -198,8 +199,9 @@ int ReadPerCpuHash(const LoadedProbe& loaded, const char* name,
                                  sizeof(Key), sizeof(Value), entry_limit, &map);
   if (error) return error;
   const int possible_cpus = libbpf_num_possible_cpus();
-  if (possible_cpus <= 0) return possible_cpus < 0 ? possible_cpus : -EINVAL;
-  std::vector<Value> per_cpu(static_cast<std::size_t>(possible_cpus));
+  std::vector<Value> per_cpu;
+  const int scratch_error = detail::AllocatePerCpuScratch(possible_cpus, &per_cpu);
+  if (scratch_error) return scratch_error;
   return detail::TraverseBoundedHash<Key>(
       map.max_entries,
       [&](const Key* cursor, Key* next) {
@@ -293,8 +295,9 @@ bool AttachOnCpuProgram(bpf_object* object, int sample_hz, LoadedProbe* loaded,
   }
 
   const int possible_cpus = libbpf_num_possible_cpus();
-  if (possible_cpus <= 0) {
-    if (error) *error = possible_cpus < 0 ? possible_cpus : -EINVAL;
+  const int cpu_count_error = detail::ValidatePerCpuScratch(possible_cpus, 8);
+  if (cpu_count_error) {
+    if (error) *error = cpu_count_error;
     return false;
   }
   std::vector<int> online_cpus;
@@ -410,8 +413,9 @@ int ReadBlockMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
       sizeof(std::uint32_t), sizeof(BlockValue), 1, &map);
   if (map_error) return map_error;
   const int possible_cpus = libbpf_num_possible_cpus();
-  if (possible_cpus <= 0) return possible_cpus < 0 ? possible_cpus : -EINVAL;
-  std::vector<BlockValue> per_cpu(static_cast<std::size_t>(possible_cpus));
+  std::vector<BlockValue> per_cpu;
+  const int scratch_error = detail::AllocatePerCpuScratch(possible_cpus, &per_cpu);
+  if (scratch_error) return scratch_error;
   std::uint32_t zero = 0;
   const int error = LookupMap(map.fd, &zero, per_cpu.data());
   if (error) return error;
