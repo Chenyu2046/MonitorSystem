@@ -108,6 +108,15 @@ bool ObservabilityStateMachine::Update(const AnomalyResult& result,
         break;
       }
 
+      // The dwell has elapsed and the score is above the recovery threshold
+      // but below the diagnostic threshold. Keep SUSPECT's cheaper probes
+      // rather than retaining COOLDOWN's scheduler probe indefinitely.
+      // Full NORMAL recovery still requires consecutive low samples.
+      if (result.overall_score < config_.diagnostic_enter_score) {
+        Enter(ObservabilityState::kSuspect, now);
+        break;
+      }
+
       diagnostic_samples_ =
           result.overall_score >= config_.diagnostic_enter_score
               ? diagnostic_samples_ + 1

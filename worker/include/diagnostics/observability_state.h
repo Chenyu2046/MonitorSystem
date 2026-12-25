@@ -6,7 +6,9 @@
  *
  * 状态链路为 NORMAL -> SUSPECT -> DIAGNOSTIC -> PROFILING -> COOLDOWN。
  * 状态机消费一轮异常评分，使用连续异常/恢复样本和时间窗口抑制瞬时
- * 尖峰；它只管理策略状态，不直接启动线程或操作 eBPF。
+ * 尖峰；冷却时间结束后，若分数高于恢复阈值但低于诊断阈值，则退回
+ * SUSPECT 降低探针成本，仍需连续恢复样本才能返回 NORMAL。只管理策略
+ * 状态，不直接启动线程或操作 eBPF。
  */
 
 #include <chrono>

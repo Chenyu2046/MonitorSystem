@@ -83,10 +83,42 @@ void TestRecoveryInterruptsCooldownEscalation() {
   CheckState(machine, State::kDiagnostic,
              "fresh post-dwell high samples escalate");
 }
+void TestCooldownDemotesIntermediateAnomaly() {
+  ObservabilityConfig config;
+  config.cooldown_sec = 3;
+  Machine machine(config);
+  const Machine::Clock::time_point start{};
+  const auto moderate = Score(config.suspect_enter_score);
+
+  for (int sec = 0; sec < 4; ++sec) {
+    machine.Update(Score(1.0), start + std::chrono::seconds(sec));
+  }
+  for (int sec = 4; sec <= 6; ++sec) {
+    machine.Update(Score(config.recovery_score),
+                   start + std::chrono::seconds(sec));
+  }
+  CheckState(machine, State::kCooldown, "cooldown entered");
+
+  machine.Update(moderate, start + 7s);
+  machine.Update(moderate, start + 8s);
+  CheckState(machine, State::kCooldown,
+             "moderate score cannot shorten cooldown dwell");
+  machine.Update(moderate, start + 9s);
+  CheckState(machine, State::kSuspect,
+             "intermediate score at dwell deadline releases scheduler probe");
+
+  // Demotion must keep true recovery hysteresis. It is not yet NORMAL.
+  machine.Update(Score(config.recovery_score), start + 10s);
+  machine.Update(Score(config.recovery_score), start + 11s);
+  CheckState(machine, State::kSuspect, "recovery still requires three samples");
+  machine.Update(Score(config.recovery_score), start + 12s);
+  CheckState(machine, State::kNormal, "recovery after demotion");
+}
 }  // namespace
 
 int main() {
   TestRecoveryInterruptsSuspectEscalation();
   TestRecoveryInterruptsCooldownEscalation();
+  TestCooldownDemotesIntermediateAnomaly();
   std::cout << "observability state regression cases passed\n";
 }
