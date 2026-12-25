@@ -41,6 +41,9 @@ bool ObservabilityStateMachine::Update(const AnomalyResult& result,
       // SUSPECT 先检查连续恢复；未恢复时再累计更严重的诊断样本，保证
       // 轻微异常不会直接跳过中间状态。
       if (RecoveryConfirmed(result)) {
+        // A recovery sample cannot also belong to a consecutive diagnostic
+        // streak, even when it is not enough to exit SUSPECT.
+        diagnostic_samples_ = 0;
         if (recovery_samples_ >= config_.anomaly_exit_count) {
           Enter(ObservabilityState::kNormal, now);
         }
