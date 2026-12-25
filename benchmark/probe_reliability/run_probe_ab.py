@@ -173,12 +173,12 @@ def run_arm(opts, protocol, env, pair, mode):
         manager_ready(manager, port)
         arm["manager_ready"] = True
         arm_origin = time.monotonic_ns()
+        phase = protocol["phase_seconds"]
+        warmup_end = arm_origin + int(phase["warmup"] * 1e9)
+        arm["phase_boundaries_s"]["warmup"] = [0.0, elapsed(arm_origin, warmup_end)]
         worker = ManagedProcess([str(opts.worker), address, "1"],
                                 env=worker_environment(opts, env, mode))
-        worker_ready(worker, manager, mode)
-        phase = protocol["phase_seconds"]
-        warmup_end = time.monotonic_ns() + int(phase["warmup"] * 1e9)
-        arm["phase_boundaries_s"]["warmup"] = [0.0, elapsed(arm_origin, warmup_end)]
+        worker_ready(worker, manager, mode, timeout_s=max(0, (warmup_end - time.monotonic_ns()) / 1e9))
         sleep_until(warmup_end)
         ensure_alive(worker, manager)
         if mode == "always-on":
@@ -193,7 +193,7 @@ def run_arm(opts, protocol, env, pair, mode):
 
         start = time.monotonic_ns()
         sample_phase(arm, "idle", worker, manager, arm_origin, start, start + int(phase["idle"] * 1e9))
-        load = CpuLoad(protocol["load_cpus"], phase["load"], env)
+        load = CpuLoad(protocol["load_cpus"], phase["load"], env, setup_s=1.5)
         sample_phase(arm, "load", worker, manager, arm_origin, load.start_ns, load.end_ns, load)
         for child in load.children:
             child.wait(timeout=2)

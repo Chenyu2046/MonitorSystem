@@ -26,7 +26,8 @@ def reasons(arm, protocol):
     startup = arm.get("startup") or {}
     expected_startup = {"probe_mode": mode, "stack_profiling_enabled": False,
                         "ebpf_compiled": True, "normal_interval_ms": 1000,
-                        "suspect_interval_ms": 1000, "diagnostic_interval_ms": 1000}
+                        "suspect_interval_ms": 1000, "diagnostic_interval_ms": 1000,
+                        "profiling_duration_sec": 15, "profiling_sample_hz": 49, "cooldown_sec": 10}
     if startup != expected_startup:
         issues.append("worker_startup_contract_unconfirmed")
     if arm.get("worker_exit_code") != 0 or arm.get("manager_exit_code") != 0:

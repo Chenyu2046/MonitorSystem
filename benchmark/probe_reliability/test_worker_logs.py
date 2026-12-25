@@ -17,7 +17,7 @@ def observation(requested=("TCP",), attached=("TCP",), state="SUSPECT", seq=2, n
 
 class LogTests(unittest.TestCase):
     def test_startup_confirmation(self):
-        kind, when, row = parse_line("[KernScopeExperiment] probe_mode=always-on stack_profiling_enabled=0 normal_interval_ms=1000 suspect_interval_ms=1000 diagnostic_interval_ms=1000 ebpf_compiled=1", 10)
+        kind, when, row = parse_line("[KernScopeExperiment] probe_mode=always-on stack_profiling_enabled=0 normal_interval_ms=1000 suspect_interval_ms=1000 diagnostic_interval_ms=1000 ebpf_compiled=1 profiling_duration_sec=15 profiling_sample_hz=49 cooldown_sec=10", 10)
         self.assertEqual((kind, when, row["probe_mode"], row["ebpf_compiled"]), ("startup", 10, "always-on", True))
         self.assertFalse(row["stack_profiling_enabled"])
 
@@ -34,9 +34,9 @@ class LogTests(unittest.TestCase):
         self.assertEqual(row["attached"], [])
         self.assertTrue(row["ready"])
 
-    def test_lifecycle_receipt_fallback_and_rpc(self):
-        row = parse_line("[KernScopeProbe] timestamp_ms=456 mode=always-on probe=TCP event=attached error=0", 123)
-        self.assertEqual(row, ("lifecycle", 123, {"mode": "always-on", "probe": "TCP", "event": "attached", "error": 0}))
+    def test_lifecycle_producer_timestamp_and_rpc(self):
+        row = parse_line("[KernScopeProbe] timestamp_ms=456 mode=always-on probe=TCP event=attached error=0 monotonic_ns=42", 123)
+        self.assertEqual(row, ("lifecycle", 42, {"mode": "always-on", "probe": "TCP", "event": "attached", "error": 0}))
         self.assertEqual(parse_line("[KernScopeRpc] sample_sequence=2 success=1 monotonic_ns=99", 123),
                          ("rpc", 99, {"sample_sequence": 2, "success": True}))
 

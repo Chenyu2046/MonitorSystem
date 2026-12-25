@@ -44,7 +44,8 @@ def parse_startup(kv):
     result = {"probe_mode": choice(kv, "probe_mode", MODES)}
     for name in ("stack_profiling_enabled", "ebpf_compiled"):
         result[name] = flag(kv, name)
-    for name in ("normal_interval_ms", "suspect_interval_ms", "diagnostic_interval_ms"):
+    for name in ("normal_interval_ms", "suspect_interval_ms", "diagnostic_interval_ms",
+                 "profiling_duration_sec", "profiling_sample_hz", "cooldown_sec"):
         result[name] = integer(kv, name, 1)
     return result
 
@@ -88,9 +89,9 @@ def parse_observation(kv):
 def parse_line(line, receipt_ns=None):
     """Return (record type, monotonic timestamp, sanitized record) or None.
 
-    Lifecycle logs from older revisions only emit wall time, so use the local
-    receiver's monotonic clock for them. Snapshot and RPC lines must carry the
-    producer's steady-clock nanoseconds on Linux to avoid delayed-pipe bias.
+    Every snapshot, lifecycle and RPC line must carry the producer's
+    steady-clock nanoseconds on Linux to avoid delayed-pipe bias. Older
+    revisions without that contract are deliberately rejected.
     """
     receipt = time.monotonic_ns() if receipt_ns is None else receipt_ns
     prefix, sep, tail = line.rstrip("\r\n").partition(" ")
@@ -104,6 +105,6 @@ def parse_line(line, receipt_ns=None):
     if prefix == "[KernScopeRpc]":
         return "rpc", integer(kv, "monotonic_ns", 1), {
             "sample_sequence": integer(kv, "sample_sequence", 1), "success": flag(kv, "success")}
-    return "lifecycle", integer(kv, "monotonic_ns", 1) if "monotonic_ns" in kv else receipt, {
+    return "lifecycle", integer(kv, "monotonic_ns", 1), {
         "probe": choice(kv, "probe", ALL_PROBES), "event": choice(kv, "event", EVENTS),
         "mode": choice(kv, "mode", MODES), "error": integer(kv, "error")}
