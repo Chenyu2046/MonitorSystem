@@ -123,6 +123,42 @@ if(BUILD_TESTING)
     target_link_libraries(diagnostics_test PRIVATE monitor_proto monitor_perf)
     add_test(NAME diagnostics_test COMMAND diagnostics_test)
 
+    # The fake backend exercises the real controller without root. When
+    # libbpf is compiled in, the same target also covers its native error path.
+    add_executable(probe_lifecycle_test
+        tests/probe_lifecycle_test.cpp
+        src/diagnostics/probe_controller.cpp
+        src/diagnostics/profile_session.cpp
+    )
+    target_include_directories(probe_lifecycle_test PRIVATE
+        ${PROJECT_SOURCE_DIR}/worker/include
+    )
+    target_link_libraries(probe_lifecycle_test PRIVATE monitor_proto)
+    if(EBPF_FOUND)
+        target_compile_definitions(probe_lifecycle_test PRIVATE ENABLE_EBPF=1)
+        target_include_directories(probe_lifecycle_test PRIVATE ${LIBBPF_INCLUDE_DIR})
+        target_link_libraries(probe_lifecycle_test PRIVATE
+            ${LIBBPF_LIBRARY} ${LIBELF_LIBRARY} ${LIBZ_LIBRARY})
+    endif()
+    add_test(NAME probe_lifecycle_test COMMAND probe_lifecycle_test)
+
+    add_executable(probe_map_traversal_test tests/probe_map_traversal_test.cpp)
+    target_include_directories(probe_map_traversal_test PRIVATE
+        ${PROJECT_SOURCE_DIR}/worker/include
+    )
+    add_test(NAME probe_map_traversal_test COMMAND probe_map_traversal_test)
+
+    add_executable(observability_state_regression_test
+        tests/observability_state_regression_test.cpp
+        src/diagnostics/observability_state.cpp
+    )
+    target_include_directories(observability_state_regression_test PRIVATE
+        ${PROJECT_SOURCE_DIR}/worker/include
+    )
+    target_link_libraries(observability_state_regression_test PRIVATE monitor_proto)
+    add_test(NAME observability_state_regression_test
+             COMMAND observability_state_regression_test)
+
     add_executable(cpu_stat_monitor_test
         tests/cpu_stat_monitor_test.cpp
         src/monitor/cpu_stat_monitor.cpp
@@ -165,6 +201,22 @@ if(BUILD_TESTING)
     add_test(NAME perf_log_test COMMAND perf_log_test)
     add_test(NAME perf_log_log_gate COMMAND perf_log_test log_gate)
     add_test(NAME perf_log_trace_gate COMMAND perf_log_test trace_gate)
+
+    # Building this test does not attach anything. Running the binary requires
+    # a dedicated Linux lab with real loaded probes and caller authorization.
+    if(EBPF_FOUND)
+        add_executable(probe_reconcile_live EXCLUDE_FROM_ALL
+            tests/probe_reconcile_live.cpp
+            src/diagnostics/probe_controller.cpp
+            src/diagnostics/profile_session.cpp
+        )
+        target_include_directories(probe_reconcile_live PRIVATE
+            ${PROJECT_SOURCE_DIR}/worker/include ${LIBBPF_INCLUDE_DIR}
+        )
+        target_compile_definitions(probe_reconcile_live PRIVATE ENABLE_EBPF=1)
+        target_link_libraries(probe_reconcile_live PRIVATE monitor_proto
+            ${LIBBPF_LIBRARY} ${LIBELF_LIBRARY} ${LIBZ_LIBRARY})
+    endif()
 endif()
 
 # 内核模块构建（可选）
