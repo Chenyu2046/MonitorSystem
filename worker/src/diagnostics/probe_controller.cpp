@@ -35,6 +35,9 @@ namespace {
 
 constexpr std::uint32_t kMaxAttachRetries = 3;
 constexpr auto kAttachRetryBaseDelay = std::chrono::seconds(5);
+constexpr std::array<ProbeKind, 5> kProbeKinds = {
+    ProbeKind::kTcp, ProbeKind::kBlockIo, ProbeKind::kScheduler,
+    ProbeKind::kOnCpuProfile, ProbeKind::kOffCpuProfile};
 
 /** @brief 判断一个失败 Probe 是否已达到下一次 attach 重试时间。 */
 bool AttachRetryDue(const ProbeController::ProbeStatus& status,
@@ -461,19 +464,88 @@ bool ReadOffCpuMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
 
 #endif  // ENABLE_EBPF
 
-}  // namespace
-
-struct ProbeController::Runtime {
+class NativeBackend final : public ProbeController::Backend {
+ public:
+  bool CanAttach() const noexcept override {
 #ifdef ENABLE_EBPF
-  std::array<LoadedProbe, 5> probes;
+    return true;
+#else
+    return false;
+#endif
+  }
+
+  int Attach(ProbeKind kind, const std::string& object_dir,
+             int sample_hz) override {
+#ifdef ENABLE_EBPF
+    int error = 0;
+    if (LoadProbe(object_dir, kind, sample_hz, &probes_[Position(kind)],
+                  &error)) {
+      return 0;
+    }
+    return error ? error : -EIO;
+#else
+    (void)kind;
+    (void)object_dir;
+    (void)sample_hz;
+    return -ENOTSUP;
+#endif
+  }
+
+  void Detach(ProbeKind kind) noexcept override {
+#ifdef ENABLE_EBPF
+    DestroyLoadedProbe(&probes_[Position(kind)]);
+#else
+    (void)kind;
+#endif
+  }
+
+  int Read(ProbeKind kind, DiagnosticSnapshot* snapshot) override {
+#ifdef ENABLE_EBPF
+    const auto& loaded = probes_[Position(kind)];
+    if (!loaded.object) return -ENODEV;
+    bool ok = false;
+    switch (kind) {
+      case ProbeKind::kTcp:
+        ok = ReadTcpMap(loaded, snapshot);
+        break;
+      case ProbeKind::kBlockIo:
+        ok = ReadBlockMap(loaded, snapshot);
+        break;
+      case ProbeKind::kScheduler:
+        ok = ReadSchedulerMap(loaded, snapshot);
+        break;
+      case ProbeKind::kOnCpuProfile:
+        ok = ReadOnCpuMap(loaded, snapshot);
+        break;
+      case ProbeKind::kOffCpuProfile:
+        ok = ReadOffCpuMap(loaded, snapshot);
+        break;
+    }
+    return ok ? 0 : -EIO;
+#else
+    (void)kind;
+    (void)snapshot;
+    return -ENOTSUP;
+#endif
+  }
+
+ private:
+#ifdef ENABLE_EBPF
+  static std::size_t Position(ProbeKind kind) {
+    return static_cast<std::size_t>(kind);
+  }
+  std::array<LoadedProbe, kProbeKinds.size()> probes_;
 #endif
 };
+
+}  // namespace
 
 ProbeController::ProbeController(std::string object_dir, int profile_sample_hz,
                                  int profile_max_duration_sec,
                                  DiagnosticProbeMode mode,
                                  bool stack_profiling_enabled,
-                                 bool lifecycle_log)
+                                 bool lifecycle_log,
+                                 std::unique_ptr<Backend> backend)
     : object_dir_(object_dir.empty() ? "worker/src/ebpf/.output"
                                      : std::move(object_dir)),
       profile_sample_hz_(std::max(1, profile_sample_hz)),
@@ -482,21 +554,20 @@ ProbeController::ProbeController(std::string object_dir, int profile_sample_hz,
       mode_(mode),
       stack_profiling_enabled_(stack_profiling_enabled),
       lifecycle_log_(lifecycle_log),
-      runtime_(std::make_unique<Runtime>()) {}
+      backend_(backend ? std::move(backend)
+                       : std::make_unique<NativeBackend>()) {}
 
-ProbeController::~ProbeController() {
+ProbeController::~ProbeController() { Reset(); }
+
+void ProbeController::Reset() {
   if (profile_session_) {
     profile_session_->Close();
     profile_session_.reset();
   }
-#ifdef ENABLE_EBPF
-  for (const auto kind : {ProbeKind::kTcp, ProbeKind::kBlockIo,
-                          ProbeKind::kScheduler, ProbeKind::kOnCpuProfile,
-                          ProbeKind::kOffCpuProfile}) {
-    DestroyLoadedProbe(&runtime_->probes[Index(kind)]);
-    if (Status(kind).attached) LogLifecycle(kind, "detached");
-  }
-#endif
+  for (auto kind : kProbeKinds) Release(kind);
+  desired_probes_.clear();
+  initialized_ = false;
+  profile_expired_ = false;
 }
 
 bool ProbeController::Apply(ObservabilityState state, ProfileType profile_type,
@@ -546,67 +617,58 @@ bool ProbeController::Apply(ObservabilityState state, ProfileType profile_type,
   };
 
   if (!changed) {
-#ifdef ENABLE_EBPF
     bool retry_due = false;
-    for (const ProbeKind kind : desired_probes_) {
-      const ProbeStatus& status = statuses_[Index(kind)];
-      if (!status.attached && AttachRetryDue(status, now)) {
-        retry_due = true;
-        break;
+    if (backend_->CanAttach()) {
+      for (const ProbeKind kind : desired_probes_) {
+        const ProbeStatus& status = statuses_[Index(kind)];
+        if (!status.attached && AttachRetryDue(status, now)) {
+          retry_due = true;
+          break;
+        }
       }
     }
     if (!retry_due) return all_available_now();
-#else
-    return all_available_now();
-#endif
   }
 
-  // 对五类 Probe 统一处理 requested/available/attached 状态。非 requested
-  // 的 Probe 必须释放旧 runtime，避免状态降级后继续持有内核资源。
+  // Reconcile each specific probe rather than rebuilding on a set change.
+  // A still-required live link retains its accumulated map and failures
+  // preserve their own retry budget and deadline.
   bool all_available = true;
-  for (ProbeKind kind :
-       {ProbeKind::kTcp, ProbeKind::kBlockIo, ProbeKind::kScheduler,
-        ProbeKind::kOnCpuProfile, ProbeKind::kOffCpuProfile}) {
+  for (ProbeKind kind : kProbeKinds) {
     ProbeStatus& status = statuses_[Index(kind)];
     const bool requested = desired.find(kind) != desired.end();
     const bool was_requested = status.requested;
-    status.requested = requested;
-
     if (!requested) {
-#ifdef ENABLE_EBPF
-      DestroyLoadedProbe(&runtime_->probes[Index(kind)]);
-      if (status.attached) LogLifecycle(kind, "detached");
-#endif
-      status.available = false;
-      status.attached = false;
-      status.last_error = 0;
-      ClearAttachRetry(&status);
+      Release(kind);
+      continue;
+    }
+    status.requested = true;
+    if (status.attached) {
+      all_available = all_available && status.available;
       continue;
     }
 
-#ifdef ENABLE_EBPF
-    // Reconcile per probe, not per desired-set revision. Keeping a live link
-    // also preserves its accumulated map. If this probe is still desired
-    // but failed to attach, retain its own retry budget and deadline.
-    // ProfileSession::Close explicitly resets stack probes when their session
-    // expires or changes type; sampling frequency is immutable per controller.
-    if (was_requested && status.attached) {
-      all_available = all_available && status.available;
+    if (!backend_->CanAttach()) {
+      status.last_error = -ENOTSUP;
+      status.snapshot_ok = false;
+      status.snapshot_error = -ENOTSUP;
+      if (!was_requested) {
+        LogLifecycle(kind, "attach_unavailable", status.last_error);
+      }
+      all_available = false;
       continue;
     }
     if (was_requested && !AttachRetryDue(status, now)) {
       all_available = false;
       continue;
     }
-    DestroyLoadedProbe(&runtime_->probes[Index(kind)]);
-    if (status.attached) LogLifecycle(kind, "detached");
-    status.last_error = 0;
-    // LoadProbe 内部完成 BPF object load、hook/perf attach 和 map 准备；
-    // 失败只记录状态并安排有限重试，不阻塞基础 MonitorInfo 上报。
-    status.attached =
-        LoadProbe(object_dir_, kind, profile_sample_hz_,
-                  &runtime_->probes[Index(kind)], &status.last_error);
+
+    status.last_error = backend_->Attach(kind, object_dir_, profile_sample_hz_);
+    status.attached = status.last_error == 0;
     status.available = status.attached;
+    // Old snapshot status does not describe a newly opened map.
+    status.snapshot_ok = false;
+    status.snapshot_error = status.last_error;
     LogLifecycle(kind, status.attached ? "attached" : "attach_failed",
                  status.last_error);
     if (status.attached) {
@@ -614,14 +676,6 @@ bool ProbeController::Apply(ObservabilityState state, ProfileType profile_type,
     } else {
       ScheduleAttachRetry(&status, now);
     }
-#else
-    status.available = false;
-    status.attached = false;
-    status.last_error = -ENOTSUP;
-    if (!was_requested) {
-      LogLifecycle(kind, "attach_unavailable", status.last_error);
-    }
-#endif
     all_available = all_available && status.available;
   }
 
@@ -632,14 +686,11 @@ bool ProbeController::Apply(ObservabilityState state, ProfileType profile_type,
 }
 
 bool ProbeController::CollectSnapshot(DiagnosticSnapshot* snapshot) {
-  // 先清空输出，避免把上一轮诊断样本误带入当前 protobuf；每种 Probe
-  // 只在 attached 时读取对应 map，读取失败通过返回值暴露给调用方。
-  if (!snapshot) {
-    return false;
-  }
+  if (!snapshot) return false;
   *snapshot = {};
 
-#ifdef ENABLE_EBPF
+  // Availability describes attachment. A separate per-probe status describes
+  // whether the most recent read was successful, including empty maps.
   snapshot->tcp_available = Status(ProbeKind::kTcp).attached;
   snapshot->block_io_available = Status(ProbeKind::kBlockIo).attached;
   snapshot->scheduler_available = Status(ProbeKind::kScheduler).attached;
@@ -649,58 +700,43 @@ bool ProbeController::CollectSnapshot(DiagnosticSnapshot* snapshot) {
       Status(ProbeKind::kOffCpuProfile).attached;
 
   bool success = true;
-  for (auto& status : statuses_) {
-    status.snapshot_ok = status.attached || !status.requested;
-    status.snapshot_error = status.snapshot_ok ? 0 : status.last_error;
-  }
-  const auto read = [&](ProbeKind kind, auto&& reader) {
-    ProbeStatus& status = Status(kind);
+  for (const auto kind : kProbeKinds) {
+    auto& status = Status(kind);
     if (!status.attached) {
-      const bool ok = !status.requested;
-      success = success && ok;
-      return ok;
+      status.snapshot_ok = !status.requested;
+      status.snapshot_error = status.snapshot_ok ? 0 : status.last_error;
+      success = status.snapshot_ok && success;
+      continue;
     }
-    status.snapshot_ok = reader();
-    status.snapshot_error = status.snapshot_ok ? 0 : -EIO;
-    success = status.snapshot_ok && success;
-    return status.snapshot_ok;
-  };
-  if (snapshot->tcp_available) {
-    read(ProbeKind::kTcp, [&] {
-      return ReadTcpMap(runtime_->probes[Index(ProbeKind::kTcp)], snapshot);
-    });
-  }
-  if (snapshot->block_io_available) {
-    read(ProbeKind::kBlockIo, [&] {
-      return ReadBlockMap(runtime_->probes[Index(ProbeKind::kBlockIo)], snapshot);
-    });
-  }
-  if (snapshot->scheduler_available) {
-    read(ProbeKind::kScheduler, [&] {
-      return ReadSchedulerMap(runtime_->probes[Index(ProbeKind::kScheduler)],
-                              snapshot);
-    });
-  }
-  if (snapshot->profiling.on_cpu_available) {
-    read(ProbeKind::kOnCpuProfile, [&] {
-      return ReadOnCpuMap(runtime_->probes[Index(ProbeKind::kOnCpuProfile)],
-                          snapshot);
-    });
-  }
-  if (snapshot->profiling.off_cpu_available) {
-    read(ProbeKind::kOffCpuProfile, [&] {
-      return ReadOffCpuMap(runtime_->probes[Index(ProbeKind::kOffCpuProfile)],
-                           snapshot);
-    });
+
+    // A map may fail after returning some keys. Stage one probe at a time,
+    // then publish only complete per-probe results.
+    DiagnosticSnapshot staged;
+    status.snapshot_error = backend_->Read(kind, &staged);
+    status.snapshot_ok = status.snapshot_error == 0;
+    if (!status.snapshot_ok) {
+      success = false;
+      continue;
+    }
+    switch (kind) {
+      case ProbeKind::kTcp:
+        snapshot->tcp = std::move(staged.tcp);
+        break;
+      case ProbeKind::kBlockIo:
+        snapshot->block_io = std::move(staged.block_io);
+        break;
+      case ProbeKind::kScheduler:
+        snapshot->scheduler = std::move(staged.scheduler);
+        break;
+      case ProbeKind::kOnCpuProfile:
+        snapshot->profiling.on_cpu = std::move(staged.profiling.on_cpu);
+        break;
+      case ProbeKind::kOffCpuProfile:
+        snapshot->profiling.off_cpu = std::move(staged.profiling.off_cpu);
+        break;
+    }
   }
   return success;
-#else
-  for (auto& status : statuses_) {
-    status.snapshot_ok = false;
-    status.snapshot_error = -ENOTSUP;
-  }
-  return true;
-#endif
 }
 
 const ProbeController::ProbeStatus& ProbeController::Status(
@@ -762,20 +798,18 @@ std::set<ProbeKind> ProbeController::DesiredFor(ObservabilityState state,
   return {};
 }
 
-void ProbeController::DetachProfile() {
-#ifdef ENABLE_EBPF
-  DestroyLoadedProbe(&runtime_->probes[Index(ProbeKind::kOnCpuProfile)]);
-  DestroyLoadedProbe(&runtime_->probes[Index(ProbeKind::kOffCpuProfile)]);
-#endif
-  for (ProbeKind kind : {ProbeKind::kOnCpuProfile, ProbeKind::kOffCpuProfile}) {
-    ProbeStatus& status = statuses_[Index(kind)];
-    if (status.attached) LogLifecycle(kind, "detached");
-    status.requested = false;
-    status.available = false;
-    status.attached = false;
-    status.last_error = 0;
-    ClearAttachRetry(&status);
+void ProbeController::Release(ProbeKind kind) {
+  auto& status = Status(kind);
+  if (status.attached) {
+    backend_->Detach(kind);
+    LogLifecycle(kind, "detached");
   }
+  status = {};
+}
+
+void ProbeController::DetachProfile() {
+  Release(ProbeKind::kOnCpuProfile);
+  Release(ProbeKind::kOffCpuProfile);
 }
 
 void ProbeController::LogLifecycle(ProbeKind kind, std::string_view event,

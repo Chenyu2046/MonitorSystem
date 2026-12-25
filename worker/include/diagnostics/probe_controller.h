@@ -43,14 +43,39 @@ enum class ProbeKind {
  */
 class ProbeController {
  public:
+  /**
+   * @brief Runtime seam: production uses libbpf; tests may inject a controlled
+   * backend to validate transitions without kernel privileges.
+   *
+   * Attach/Read return 0 on success or negative errno; a failed Attach must
+   * leave no live resources. Detach must be idempotent and not throw.
+   * All calls are serialized by the owning sampling/control thread.
+   */
+  class Backend {
+   public:
+    virtual ~Backend() = default;
+    virtual bool CanAttach() const noexcept = 0;
+    virtual int Attach(ProbeKind kind, const std::string& object_dir,
+                       int sample_hz) = 0;
+    virtual void Detach(ProbeKind kind) noexcept = 0;
+    virtual int Read(ProbeKind kind, DiagnosticSnapshot* snapshot) = 0;
+  };
+
   explicit ProbeController(std::string object_dir = {},
                            int profile_sample_hz = 49,
                            int profile_max_duration_sec = 30,
                            DiagnosticProbeMode mode =
                                DiagnosticProbeMode::kAdaptive,
                            bool stack_profiling_enabled = true,
-                           bool lifecycle_log = false);
+                           bool lifecycle_log = false,
+                           std::unique_ptr<Backend> backend = {});
   ~ProbeController();
+
+  /** @brief Detach all probes and clear session/desired state. Call only
+   * after stopping sampling; repeated calls have no additional effect.
+   * ApplyCount remains cumulative for the controller's lifetime.
+   */
+  void Reset();
 
   /**
    * @brief 将状态机状态转换为 Probe attach/detach 操作。
@@ -62,8 +87,8 @@ class ProbeController {
       ProfileSession::Clock::time_point now = ProfileSession::Clock::now());
   /**
    * @brief 从已 attach Probe 的 BPF map 聚合一轮诊断快照。
-   * @return snapshot 非空且读取路径成功时返回 true；未启用 eBPF 时不
-   * 产生数据但保持接口可调用。
+   * @return snapshot 非空且所有 requested Probe 都读取成功时返回 true。
+   * 失败 Probe 不会贡献部分样本；已成功的其他 Probe 仍可提交。
    */
   bool CollectSnapshot(DiagnosticSnapshot* snapshot);
 
@@ -92,14 +117,13 @@ class ProbeController {
   ProbeStatus& Status(ProbeKind kind);
 
  private:
-  struct Runtime;
-
   static std::size_t Index(ProbeKind kind);
   static std::set<ProbeKind> DesiredFor(ObservabilityState state,
                                         ProfileType profile_type,
                                         bool profile_active,
                                         DiagnosticProbeMode mode);
   void DetachProfile();
+  void Release(ProbeKind kind);
   void LogLifecycle(ProbeKind kind, std::string_view event, int error = 0) const;
 
   std::string object_dir_;
@@ -112,7 +136,7 @@ class ProbeController {
   std::array<ProbeStatus, 5> statuses_{};
   std::size_t apply_count_ = 0;
   bool initialized_ = false;
-  std::unique_ptr<Runtime> runtime_;
+  std::unique_ptr<Backend> backend_;
   std::uint64_t next_profile_id_ = 1;
   std::unique_ptr<ProfileSession> profile_session_;
   bool profile_expired_ = false;
