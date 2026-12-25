@@ -107,6 +107,25 @@ bool HasLockWaitStack(const monitor::proto::ProfileEntry& profile) {
   return false;
 }
 
+// A legacy Worker might omit status entirely. Keep its known metrics readable,
+// but do not let stale/contradictory payload override an explicitly failed,
+// detached or unrequested Probe. Any conflicting duplicate fails closed.
+bool HealthyProbeStatus(const monitor::proto::ProbeRuntimeStatus& status) {
+  return status.requested() && status.available() && status.attached() &&
+         status.snapshot_ok() && status.last_error() == 0 &&
+         status.snapshot_error() == 0;
+}
+
+bool AllowsProbeEvidence(const monitor::proto::DiagnosticSnapshot& snapshot,
+                         std::string_view probe) {
+  return std::none_of(snapshot.probe_status().begin(),
+                      snapshot.probe_status().end(),
+                      [probe](const auto& status) {
+                        return std::string_view(status.probe()) == probe &&
+                               !HealthyProbeStatus(status);
+                      });
+}
+
 bool IsFiniteNonnegative(double value) {
   return std::isfinite(value) && value >= 0.0;
 }
@@ -291,35 +310,41 @@ std::vector<Evidence> EvidenceBuilder::Build(
   // DiagnosticSnapshot 是另一条异常诊断路径；普通 MonitorInfo 缺少
   // 这些进程/请求级证据时，构建器不会虚构对应 evidence。
   if (info.has_diagnostic()) {
-    for (const auto& signal : info.diagnostic().signals()) {
-      if (signal.metric() == "tcp_retransmissions") {
+    const auto& diagnostic = info.diagnostic();
+    const bool tcp_ok = AllowsProbeEvidence(diagnostic, "TCP");
+    const bool block_ok = AllowsProbeEvidence(diagnostic, "BLOCK_IO");
+    const bool scheduler_ok = AllowsProbeEvidence(diagnostic, "SCHEDULER");
+    const bool oncpu_ok = AllowsProbeEvidence(diagnostic, "ONCPU");
+    const bool offcpu_ok = AllowsProbeEvidence(diagnostic, "OFFCPU");
+    for (const auto& signal : diagnostic.signals()) {
+      if (signal.metric() == "tcp_retransmissions" && tcp_ok) {
         Add(&evidence, EvidenceType::kTcpRetrans, "DiagnosticSnapshot",
             signal.value(), signal.unit(), signal.anomaly_score(), timestamp,
             "TCP retransmission aggregate", signal.target());
-      } else if (signal.metric() == "block_io_avg_latency_ms") {
+      } else if (signal.metric() == "block_io_avg_latency_ms" && block_ok) {
         Add(&evidence, EvidenceType::kBpfBlockLatency,
             "DiagnosticSnapshot.block_io", signal.value(), signal.unit(),
             std::max(signal.anomaly_score(),
                      Severity(signal.value(), 10.0, 40.0)),
             timestamp, "eBPF block I/O latency", signal.target());
-      } else if (signal.metric() == "scheduler_switches") {
+      } else if (signal.metric() == "scheduler_switches" && scheduler_ok) {
         Add(&evidence, EvidenceType::kSchedulerSwitches,
             "DiagnosticSnapshot.scheduler", signal.value(), signal.unit(),
             signal.anomaly_score(), timestamp, "scheduler context switches",
             signal.target());
-      } else if (signal.metric() == "scheduler_wakeups") {
+      } else if (signal.metric() == "scheduler_wakeups" && scheduler_ok) {
         Add(&evidence, EvidenceType::kSchedulerWakeups,
             "DiagnosticSnapshot.scheduler", signal.value(), signal.unit(),
             signal.anomaly_score(), timestamp, "scheduler wakeups",
             signal.target());
       }
     }
-    for (const auto& status : info.diagnostic().probe_status()) {
-      if (status.requested() &&
-          (!status.available() || !status.attached() ||
-           !status.snapshot_ok())) {
+    for (const auto& status : diagnostic.probe_status()) {
+      if (status.requested() && !HealthyProbeStatus(status)) {
         const bool read_failed = status.available() && status.attached() &&
-                                 !status.snapshot_ok();
+                                 status.last_error() == 0 &&
+                                 (!status.snapshot_ok() ||
+                                  status.snapshot_error() != 0);
         const int error =
             read_failed ? status.snapshot_error() : status.last_error();
         Add(&evidence, EvidenceType::kDiagnosticCapabilityDegraded,
@@ -331,11 +356,11 @@ std::vector<Evidence> EvidenceBuilder::Build(
             status.probe());
       }
     }
-    if (info.diagnostic().oncpu_profiles_size() > 0) {
+    if (oncpu_ok && diagnostic.oncpu_profiles_size() > 0) {
       double samples = 0.0;
       std::string detail = "top On-CPU profile entries";
       bool has_stack = false;
-      for (const auto& profile : info.diagnostic().oncpu_profiles()) {
+      for (const auto& profile : diagnostic.oncpu_profiles()) {
         if (profile.user_stack_size() == 0 &&
             profile.kernel_stack_size() == 0) {
           continue;
@@ -351,13 +376,13 @@ std::vector<Evidence> EvidenceBuilder::Build(
             samples, "samples", 1.0, timestamp, detail);
       }
     }
-    if (info.diagnostic().offcpu_profiles_size() > 0) {
+    if (offcpu_ok && diagnostic.offcpu_profiles_size() > 0) {
       double duration_ns = 0.0;
       std::string detail = "top Off-CPU profile entries";
       std::string lock_detail;
       double lock_duration_ns = 0.0;
       bool has_stack = false;
-      for (const auto& profile : info.diagnostic().offcpu_profiles()) {
+      for (const auto& profile : diagnostic.offcpu_profiles()) {
         if (profile.kernel_stack_size() == 0) {
           continue;
         }

@@ -346,6 +346,121 @@ void TestProbeSnapshotReadFailureIsDegradedEvidence() {
   assert(evidence.front().value == -5.0);
 }
 
+monitor::proto::ProbeRuntimeStatus* AddHealthyStatus(
+    monitor::proto::DiagnosticSnapshot* diagnostic, const char* name) {
+  auto* status = diagnostic->add_probe_status();
+  status->set_probe(name);
+  status->set_requested(true);
+  status->set_available(true);
+  status->set_attached(true);
+  status->set_snapshot_ok(true);
+  return status;
+}
+
+monitor::proto::MonitorInfo MakeProbePayload() {
+  monitor::proto::MonitorInfo info;
+  auto* diagnostic = info.mutable_diagnostic();
+  const auto signal = [diagnostic](const char* metric, const char* unit) {
+    auto* item = diagnostic->add_signals();
+    item->set_metric(metric);
+    item->set_value(50);
+    item->set_unit(unit);
+  };
+  signal("tcp_retransmissions", "count");
+  signal("block_io_avg_latency_ms", "ms");
+  signal("scheduler_switches", "count");
+  signal("scheduler_wakeups", "count");
+  auto* oncpu = diagnostic->add_oncpu_profiles();
+  oncpu->set_samples(10);
+  oncpu->add_user_stack()->set_symbol("busy_loop");
+  auto* offcpu = diagnostic->add_offcpu_profiles();
+  offcpu->set_samples(10);
+  offcpu->set_total_offcpu_ns(1000);
+  offcpu->add_kernel_stack()->set_symbol("futex_wait");
+  return info;
+}
+
+void TestProbeStatusGatesOnlyMatchingEvidence() {
+  using monitor::diagnostics::EvidenceType;
+  const std::array<const char*, 7> probes{
+      "TCP", "BLOCK_IO", "SCHEDULER", "SCHEDULER", "ONCPU", "OFFCPU",
+      "OFFCPU"};
+  const std::array<EvidenceType, 7> types{
+      EvidenceType::kTcpRetrans, EvidenceType::kBpfBlockLatency,
+      EvidenceType::kSchedulerSwitches, EvidenceType::kSchedulerWakeups,
+      EvidenceType::kOnCpuStack, EvidenceType::kOffCpuStack,
+      EvidenceType::kLockWaitStack};
+
+  monitor::diagnostics::EvidenceBuilder builder;
+  const auto timestamp = std::chrono::system_clock::time_point{};
+  // Omitted status is legal for old Worker versions. A healthy status likewise
+  // leaves the data intact; a failed unrelated probe doesn't erase valid data.
+  auto info = MakeProbePayload();
+  auto evidence = builder.Build(info, timestamp);
+  for (const auto type : types) assert(HasEvidence(evidence, type));
+
+  for (const auto* probe : {"TCP", "BLOCK_IO", "SCHEDULER", "ONCPU", "OFFCPU"}) {
+    info = MakeProbePayload();
+    AddHealthyStatus(info.mutable_diagnostic(), probe);
+    evidence = builder.Build(info, timestamp);
+    for (const auto type : types) assert(HasEvidence(evidence, type));
+
+    for (int failure = 0; failure < 6; ++failure) {
+      info = MakeProbePayload();
+      auto* status = AddHealthyStatus(info.mutable_diagnostic(), probe);
+      switch (failure) {
+        case 0: status->set_requested(false); break;
+        case 1: status->set_available(false); break;
+        case 2: status->set_attached(false); break;
+        case 3: status->set_snapshot_ok(false); break;
+        case 4: status->set_last_error(-5); break;
+        case 5: status->set_snapshot_error(-5); break;
+      }
+      evidence = builder.Build(info, timestamp);
+      for (std::size_t index = 0; index < types.size(); ++index) {
+        const bool matches = std::string(probes[index]) == probe;
+        assert(HasEvidence(evidence, types[index]) == !matches);
+      }
+      assert(HasEvidence(evidence, EvidenceType::kDiagnosticCapabilityDegraded) ==
+             (failure != 0));
+    }
+  }
+}
+
+void TestContradictoryDuplicateProbeStatusFailsClosed() {
+  using monitor::diagnostics::EvidenceType;
+  monitor::diagnostics::EvidenceBuilder builder;
+  for (const bool failed_first : {false, true}) {
+    auto info = MakeProbePayload();
+    auto* diagnostic = info.mutable_diagnostic();
+    auto* first = AddHealthyStatus(diagnostic, "TCP");
+    if (failed_first) first->set_snapshot_ok(false);
+    auto* second = AddHealthyStatus(diagnostic, "TCP");
+    if (!failed_first) second->set_snapshot_ok(false);
+    const auto evidence = builder.Build(info, std::chrono::system_clock::now());
+    assert(!HasEvidence(evidence, EvidenceType::kTcpRetrans));
+    assert(HasEvidence(evidence, EvidenceType::kBpfBlockLatency));
+    assert(HasEvidence(evidence, EvidenceType::kDiagnosticCapabilityDegraded));
+  }
+}
+
+void TestFailedTcpProbeCannotCompleteNetworkRule() {
+  auto info = MakeProbePayload();
+  auto* net = info.add_net_info();
+  net->set_rcv_packets_rate(120000);
+  auto* softirq = info.add_soft_irq();
+  softirq->set_net_rx(120000);
+  softirq->set_sample_valid(true);
+  auto* status = AddHealthyStatus(info.mutable_diagnostic(), "TCP");
+  status->set_snapshot_ok(false);
+  status->set_snapshot_error(-5);
+  monitor::diagnostics::EvidenceBuilder builder;
+  monitor::diagnostics::RootCauseEngine engine;
+  const auto evidence = builder.Build(info, std::chrono::system_clock::now());
+  assert(!HasCause(engine.Evaluate(evidence),
+                   monitor::diagnostics::RootCauseType::kNetworkStackPressure));
+}
+
 /** @brief 验证单个 incident 持久化失败会保持 degraded 状态。 */
 void TestPersistenceFailureRemainsDegradedAfterOtherSuccess() {
   monitor::DiagnosticPersistenceState state;
@@ -423,6 +538,9 @@ int main() {
   TestDiskWaitDoesNotBecomeLockContention();
   TestProbeCapabilityDegradedEvidence();
   TestProbeSnapshotReadFailureIsDegradedEvidence();
+  TestProbeStatusGatesOnlyMatchingEvidence();
+  TestContradictoryDuplicateProbeStatusFailsClosed();
+  TestFailedTcpProbeCannotCompleteNetworkRule();
   TestPersistenceFailureRemainsDegradedAfterOtherSuccess();
   TestMemoryOnlyPersistenceDoesNotAccumulatePendingIncidents();
   TestMysqlTimeoutParsing();
