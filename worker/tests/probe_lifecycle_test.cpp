@@ -1,4 +1,5 @@
 #include "diagnostics/probe_controller.h"
+#include "diagnostics/detail/probe_cpu_list.h"
 
 #include <array>
 #include <cerrno>
@@ -380,6 +381,30 @@ void TestNativeMissingObjects() {
   REQUIRE(!status.requested && !status.attached && status.last_error == 0);
 }
 
+void TestOnlineCpuList() {
+  using monitor::diagnostics::detail::ParseOnlineCpuList;
+  std::vector<int> cpus{99};
+  REQUIRE(ParseOnlineCpuList("0-2,6,8-9", 6, &cpus) == 0);
+  REQUIRE(cpus == (std::vector<int>{0, 1, 2, 6, 8, 9}));
+  REQUIRE(ParseOnlineCpuList("7", 1, &cpus) == 0);
+  REQUIRE(cpus == (std::vector<int>{7}));
+  // Sparse and very large CPU IDs are different from CPU counts.
+  REQUIRE(ParseOnlineCpuList("0,2147483647", 2, &cpus) == 0);
+  REQUIRE(cpus == (std::vector<int>{0, 2147483647}));
+
+  const auto saved = cpus;
+  for (const auto malformed : {"", "-1", "+1", "2-1", "0,", ",0", "0,,2",
+                               "1-2,2-3", "2,1", "1-",
+                               "2147483648", "0-1:2", "0, 1"}) {
+    REQUIRE(ParseOnlineCpuList(malformed, 100, &cpus) == -EINVAL);
+    REQUIRE(cpus == saved);
+  }
+  REQUIRE(ParseOnlineCpuList("0-2147483647", 100, &cpus) == -E2BIG);
+  REQUIRE(cpus == saved);
+  REQUIRE(ParseOnlineCpuList("0", 0, &cpus) == -EINVAL);
+  REQUIRE(ParseOnlineCpuList("0", 1, nullptr) == -EINVAL);
+}
+
 }  // namespace
 
 int main() {
@@ -392,5 +417,6 @@ int main() {
   TestLifecycleLogClockAndOrdering();
   TestRetryRecoveryWithoutPolicyChange();
   TestNativeMissingObjects();
+  TestOnlineCpuList();
   std::cout << "PASS deterministic probe reconciliation and native error-path tests (no live kernel measurements)\n";
 }

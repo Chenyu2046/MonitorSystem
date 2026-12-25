@@ -10,6 +10,7 @@
 
 #include "diagnostics/probe_controller.h"
 #include "diagnostics/detail/probe_map_traversal.h"
+#include "diagnostics/detail/probe_cpu_list.h"
 #include "diagnostics/probe_experiment_log.h"
 
 #include <algorithm>
@@ -25,6 +26,7 @@
 
 #include <array>
 #include <cstring>
+#include <fstream>
 
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
@@ -267,6 +269,15 @@ bool AttachGenericPrograms(bpf_object* object, LoadedProbe* loaded,
   return !loaded->links.empty();
 }
 
+int ReadOnlineCpuIds(std::size_t max_cpus, std::vector<int>* cpus) {
+  errno = 0;
+  std::ifstream stream("/sys/devices/system/cpu/online");
+  if (!stream) return errno ? -errno : -EIO;
+  std::string list;
+  if (!std::getline(stream, list)) return -EIO;
+  return detail::ParseOnlineCpuList(list, max_cpus, cpus);
+}
+
 bool AttachOnCpuProgram(bpf_object* object, int sample_hz, LoadedProbe* loaded,
                         int* error) {
   bpf_program* program = nullptr;
@@ -280,9 +291,14 @@ bool AttachOnCpuProgram(bpf_object* object, int sample_hz, LoadedProbe* loaded,
 
   const int possible_cpus = libbpf_num_possible_cpus();
   if (possible_cpus <= 0) {
-    if (error) {
-      *error = -EINVAL;
-    }
+    if (error) *error = possible_cpus < 0 ? possible_cpus : -EINVAL;
+    return false;
+  }
+  std::vector<int> online_cpus;
+  const auto max_cpus = static_cast<std::size_t>(possible_cpus);
+  const int cpus_error = ReadOnlineCpuIds(max_cpus, &online_cpus);
+  if (cpus_error) {
+    if (error) *error = cpus_error;
     return false;
   }
 
@@ -295,7 +311,7 @@ bool AttachOnCpuProgram(bpf_object* object, int sample_hz, LoadedProbe* loaded,
   attr.disabled = 1;
   attr.exclude_hv = 1;
 
-  for (int cpu = 0; cpu < possible_cpus; ++cpu) {
+  for (int cpu : online_cpus) {
     const int fd =
         static_cast<int>(syscall(SYS_perf_event_open, &attr, -1, cpu, -1,
                                  PERF_FLAG_FD_CLOEXEC));
@@ -319,6 +335,17 @@ bool AttachOnCpuProgram(bpf_object* object, int sample_hz, LoadedProbe* loaded,
     BpfLink owned_link(link);
     loaded->links.push_back(std::move(owned_link));
   }
+
+  // Hotplug during setup may leave a silently incomplete profiling set.
+  // Refuse the whole staged attachment, and let the controller retry, if
+  // the online CPU list changed before we completed attach. CPU coverage
+  // is the stable list observed during setup, not a hotplug subscription.
+  std::vector<int> verified;
+  const int verified_error = ReadOnlineCpuIds(max_cpus, &verified);
+  if (verified_error || verified != online_cpus) {
+    if (error) *error = verified_error ? verified_error : -EAGAIN;
+    return false;
+  }
   return true;
 }
 
@@ -334,7 +361,8 @@ bool LoadProbe(const std::string& object_dir, ProbeKind kind, int sample_hz,
 
   LoadedProbe staged;
   staged.object.reset(raw_object);
-  const int load_error = bpf_object__load(staged.object.get());
+  errno = 0;
+  const int load_error = CallError(bpf_object__load(staged.object.get()));
   if (load_error) {
     if (error) *error = load_error;
     return false;
