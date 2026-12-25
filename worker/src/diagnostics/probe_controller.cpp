@@ -851,22 +851,28 @@ void ProbeController::DetachProfile() {
 }
 
 void ProbeController::LogLifecycle(ProbeKind kind, std::string_view event,
-                                   int error) const {
+                                   int error) const noexcept {
   if (!lifecycle_log_) return;
-  static constexpr const char* kProbeNames[] = {
-      "TCP", "BLOCK_IO", "SCHEDULER", "ONCPU", "OFFCPU"};
-  const auto timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count();
-  const auto monotonic_ns =
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-          ProfileSession::Clock::now().time_since_epoch()).count();
-  std::ostringstream out;
-  out << "[KernScopeProbe] timestamp_ms=" << timestamp_ms
-      << " mode="
-      << (mode_ == DiagnosticProbeMode::kAlwaysOn ? "always-on" : "adaptive")
-      << " probe=" << kProbeNames[Index(kind)] << " event=" << event
-      << " error=" << error << " monotonic_ns=" << monotonic_ns;
-  WriteProbeExperimentRecord(out.str());
+  try {
+    static constexpr const char* kProbeNames[] = {
+        "TCP", "BLOCK_IO", "SCHEDULER", "ONCPU", "OFFCPU"};
+    const auto timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const auto monotonic_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            ProfileSession::Clock::now().time_since_epoch()).count();
+    std::ostringstream out;
+    out << "[KernScopeProbe] timestamp_ms=" << timestamp_ms
+        << " mode="
+        << (mode_ == DiagnosticProbeMode::kAlwaysOn ? "always-on" : "adaptive")
+        << " probe=" << kProbeNames[Index(kind)] << " event=" << event
+        << " error=" << error << " monotonic_ns=" << monotonic_ns;
+    WriteProbeExperimentRecord(out.str());
+  } catch (...) {
+    // Experiment logging is optional. If its output fails after a successful
+    // native transition, do not interrupt cleanup or falsify resource state.
+    // An incomplete lifecycle log is not valid experiment evidence.
+  }
 }
 
 }  // namespace monitor::diagnostics

@@ -423,6 +423,40 @@ void TestStatusReadOnlyAndInvalidKind() {
   REQUIRE(!c.Status(ProbeKind::kTcp).requested);
 }
 
+struct BrokenLogBuffer : std::streambuf {
+  std::streamsize xsputn(const char*, std::streamsize) override {
+    throw std::runtime_error("injected experiment output failure");
+  }
+  int overflow(int) override {
+    throw std::runtime_error("injected experiment output failure");
+  }
+};
+
+void TestLoggingFailureDoesNotBreakOwnership() {
+  const auto t = Clock::time_point{} + 100s;
+  auto calls = std::make_shared<Calls>();
+  BrokenLogBuffer broken_buffer;
+  const auto original_exceptions = std::cout.exceptions();
+  auto* original_buffer = std::cout.rdbuf(&broken_buffer);
+  std::cout.exceptions(std::ios::badbit | std::ios::failbit);
+  {
+    ProbeController c({}, 49, 5, DiagnosticProbeMode::kAdaptive, false, true,
+                      std::make_unique<FakeBackend>(calls));
+    REQUIRE(c.Apply(State::kDiagnostic, ProfileType::kOnCpu, t));
+    REQUIRE(c.Status(ProbeKind::kTcp).attached);
+    REQUIRE(c.ApplyCount() == 1);
+    REQUIRE(c.Apply(State::kDiagnostic, ProfileType::kOnCpu, t + 1s));
+    REQUIRE(calls->attach[Index(ProbeKind::kTcp)] == 1);
+    c.Reset();
+    REQUIRE(c.DesiredProbes().empty());
+    REQUIRE(calls->attach == calls->detach);
+  }
+  std::cout.exceptions(std::ios::goodbit);
+  std::cout.rdbuf(original_buffer);
+  std::cout.clear();
+  std::cout.exceptions(original_exceptions);
+}
+
 }  // namespace
 
 int main() {
@@ -437,5 +471,6 @@ int main() {
   TestNativeMissingObjects();
   TestOnlineCpuList();
   TestStatusReadOnlyAndInvalidKind();
+  TestLoggingFailureDoesNotBreakOwnership();
   std::cout << "PASS deterministic probe reconciliation and native error-path tests (no live kernel measurements)\n";
 }

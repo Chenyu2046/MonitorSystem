@@ -128,7 +128,7 @@ class ProbeController {
                                         DiagnosticProbeMode mode);
   void DetachProfile();
   void Release(ProbeKind kind);
-  void LogLifecycle(ProbeKind kind, std::string_view event, int error = 0) const;
+  void LogLifecycle(ProbeKind kind, std::string_view event, int error = 0) const noexcept;
 
   std::string object_dir_;
   int profile_sample_hz_;
