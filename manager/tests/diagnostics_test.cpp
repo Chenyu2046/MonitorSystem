@@ -6,6 +6,7 @@
  * profiling 样本、lock wait 和 MySQL 降级状态解释错误。
  */
 
+#include <algorithm>
 #include <cassert>
 #include <array>
 #include <chrono>
@@ -632,6 +633,106 @@ void TestEvidenceDetailsDistinguishCumulativeProbeValuesFromRates() {
   }
 }
 
+monitor::proto::MonitorInfo MakeNetworkPressureBaseInfo() {
+  monitor::proto::MonitorInfo info;
+  auto* net = info.add_net_info();
+  net->set_rcv_packets_rate(120000);
+  net->set_sample_valid(true);
+  auto* softirq = info.add_soft_irq();
+  softirq->set_net_rx(120000);
+  softirq->set_sample_valid(true);
+  return info;
+}
+
+void TestNetworkRuleTcpCandidateOrderPermutation() {
+  using monitor::diagnostics::EvidenceType;
+  using monitor::diagnostics::RootCauseType;
+  monitor::diagnostics::EvidenceBuilder builder;
+  monitor::diagnostics::RootCauseEngine engine;
+  std::array<int, 3> values{0, 2, 7};
+  do {
+    auto info = MakeNetworkPressureBaseInfo();
+    auto* diagnostic = info.mutable_diagnostic();
+    AddHealthyStatus(diagnostic, "TCP");
+    for (const int value : values) {
+      auto* signal = diagnostic->add_signals();
+      signal->set_metric("tcp_retransmissions");
+      signal->set_unit("count");
+      signal->set_value(value);
+      signal->set_target("pid:" + std::to_string(value));
+    }
+    const auto evidence = builder.Build(info, std::chrono::system_clock::now());
+    const auto causes = engine.Evaluate(evidence);
+    const auto match = std::find_if(causes.begin(), causes.end(),
+                                    [](const auto& cause) {
+      return cause.type == RootCauseType::kNetworkStackPressure;
+    });
+    assert(match != causes.end());
+    assert(std::abs(match->confidence - 1.0) < 1e-12);
+    assert(match->evidence_ids.size() == 3);  // one TCP contribution only
+    for (const auto& item : evidence) {
+      if (item.type != EvidenceType::kTcpRetrans) continue;
+      const bool selected = std::find(match->evidence_ids.begin(),
+                                      match->evidence_ids.end(), item.id) !=
+                            match->evidence_ids.end();
+      assert(selected == (item.target == "pid:7"));
+    }
+  } while (std::next_permutation(values.begin(), values.end()));
+}
+
+void TestNetworkRuleTcpCandidateTieBreakAndInvalidValues() {
+  using monitor::diagnostics::Evidence;
+  using monitor::diagnostics::EvidenceType;
+  using monitor::diagnostics::RootCauseType;
+  monitor::diagnostics::EvidenceBuilder builder;
+  monitor::diagnostics::RootCauseEngine engine;
+  const auto timestamp = std::chrono::system_clock::time_point{};
+  const auto base = builder.Build(MakeNetworkPressureBaseInfo(), timestamp);
+  const auto tcp = [timestamp](const char* id, double value, double severity) {
+    return Evidence{id, EvidenceType::kTcpRetrans, "DiagnosticSnapshot", "task",
+                    value, "count", severity, timestamp, "cumulative"};
+  };
+
+  // Same value prefers stronger severity, then stable lexical ID. Malformed
+  // direct Evidence inputs must not mask or replace a valid positive match.
+  const std::vector<Evidence> candidates{
+      tcp("weak", 7.0, 0.1), tcp("z", 7.0, 0.8), tcp("a", 7.0, 0.8),
+      tcp("nonfinite", std::numeric_limits<double>::infinity(), 0.9),
+      tcp("bad-score", 99.0, std::numeric_limits<double>::infinity())};
+  std::array<int, 5> order{0, 1, 2, 3, 4};
+  do {
+    auto evidence = base;
+    for (const int index : order) evidence.push_back(candidates[index]);
+    const auto causes = engine.Evaluate(evidence);
+    assert(causes.size() == 1);
+    assert(causes[0].type == RootCauseType::kNetworkStackPressure);
+    assert(causes[0].evidence_ids.size() == 3);
+    assert(causes[0].evidence_ids.back() == "a");
+  } while (std::next_permutation(order.begin(), order.end()));
+
+  // PPS and NET_RX/TX softirq are high, yet known zero/invalid retransmissions
+  // cannot complete the three-signal rule.
+  auto evidence = base;
+  evidence.push_back(tcp("zero1", 0.0, 0.0));
+  evidence.push_back(tcp("zero2", 0.0, 1.0));
+  assert(!HasCause(engine.Evaluate(evidence), RootCauseType::kNetworkStackPressure));
+  evidence.push_back(tcp("negative", -5.0, 1.0));
+  evidence.push_back(tcp("nan", std::numeric_limits<double>::quiet_NaN(), 1.0));
+  evidence.push_back(candidates[3]);
+  evidence.push_back(candidates[4]);
+  assert(!HasCause(engine.Evaluate(evidence), RootCauseType::kNetworkStackPressure));
+
+  evidence.push_back(tcp("valid", 7.0, 0.0));
+  for (const auto required : {EvidenceType::kNetPps, EvidenceType::kSoftirqNetRx}) {
+    auto missing = evidence;
+    missing.erase(std::remove_if(missing.begin(), missing.end(),
+                                 [required](const auto& item) {
+      return item.type == required;
+    }), missing.end());
+    assert(!HasCause(engine.Evaluate(missing), RootCauseType::kNetworkStackPressure));
+  }
+}
+
 /** @brief 验证单个 incident 持久化失败会保持 degraded 状态。 */
 void TestPersistenceFailureRemainsDegradedAfterOtherSuccess() {
   monitor::DiagnosticPersistenceState state;
@@ -712,6 +813,8 @@ int main() {
   TestProbeStatusGatesOnlyMatchingEvidence();
   TestContradictoryDuplicateProbeStatusFailsClosed();
   TestFailedTcpProbeCannotCompleteNetworkRule();
+  TestNetworkRuleTcpCandidateOrderPermutation();
+  TestNetworkRuleTcpCandidateTieBreakAndInvalidValues();
   TestMalformedDiagnosticSignalIsNotEvidence();
   TestZeroValuedProbeMetricsRemainEvidence();
   TestProfileEvidenceRequiresPositiveSamplesAndMeaningfulFrames();

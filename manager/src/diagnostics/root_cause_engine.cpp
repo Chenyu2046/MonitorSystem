@@ -10,6 +10,7 @@
 #include "diagnostics/root_cause_engine.h"
 
 #include <algorithm>
+#include <cmath>
 #include <initializer_list>
 #include <string>
 #include <utility>
@@ -26,6 +27,27 @@ const Evidence* Find(const std::vector<Evidence>& evidence, EvidenceType type,
     }
   }
   return nullptr;
+}
+
+// TCP evidence is per task and cumulative since attachment. A valid zero on
+// one task must not mask positive observations on another. Select one strongest
+// eligible record to retain the rule's existing single TCP match weight.
+const Evidence* FindPositiveTcpRetrans(const std::vector<Evidence>& evidence) {
+  const Evidence* strongest = nullptr;
+  for (const auto& item : evidence) {
+    if (item.type != EvidenceType::kTcpRetrans ||
+        !std::isfinite(item.value) || item.value <= 0.0 ||
+        !std::isfinite(item.severity) || item.severity < 0.0) {
+      continue;
+    }
+    if (!strongest || item.value > strongest->value ||
+        (item.value == strongest->value &&
+         (item.severity > strongest->severity ||
+          (item.severity == strongest->severity && item.id < strongest->id)))) {
+      strongest = &item;
+    }
+  }
+  return strongest;
 }
 
 const Evidence* FindHealth(const std::vector<Evidence>& evidence,
@@ -165,15 +187,12 @@ std::vector<RootCause> RootCauseEngine::Evaluate(
 
   const Evidence* pps = Find(evidence, EvidenceType::kNetPps, 0.5);
   const Evidence* softirq = Find(evidence, EvidenceType::kSoftirqNetRx, 0.5);
-  const Evidence* retrans = Find(evidence, EvidenceType::kTcpRetrans);
+  const Evidence* retrans = FindPositiveTcpRetrans(evidence);
   double network_score = 0.0;
   std::vector<std::string> network_ids;
   AddMatch(pps, 1.0 / 3.0, &network_score, &network_ids);
   AddMatch(softirq, 1.0 / 3.0, &network_score, &network_ids);
-  if (retrans && retrans->value > 0.0) {
-    network_score += 1.0 / 3.0;
-    network_ids.push_back(retrans->id);
-  }
+  AddMatch(retrans, 1.0 / 3.0, &network_score, &network_ids);
   if (network_ids.size() >= 3) {
     causes.push_back(MakeCause(RootCauseType::kNetworkStackPressure,
                                network_score, network_ids));
