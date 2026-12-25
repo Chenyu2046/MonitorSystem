@@ -477,7 +477,8 @@ int ReadOnCpuMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
   MapDescriptor stack_map;
   const int error = FindStackMap(loaded, "oncpu_stack_traces", &stack_map);
   if (error) return error;
-  return ReadPerCpuHash<OnCpuKey, OnCpuValue>(
+  auto& records = snapshot->profiling.on_cpu;
+  const int aggregate_error = ReadPerCpuHash<OnCpuKey, OnCpuValue>(
       loaded, "oncpu_stack_counts", 4096,
       [&](const OnCpuKey& key, const std::vector<OnCpuValue>& per_cpu) {
         OnCpuProfileSample sample;
@@ -490,14 +491,18 @@ int ReadOnCpuMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
             return -EOVERFLOW;
           }
         }
+        if (sample.samples == 0) return 0;  // insertion may be in progress
+        records.push_back(std::move(sample));
+        return 0;
+      });
+  if (aggregate_error) return aggregate_error;
+  return detail::MaterializeProfileTop(
+      &records, detail::OnCpuRanksBefore, [&](OnCpuProfileSample& sample) {
         const int user_error = ReadStackTrace(
             stack_map.fd, sample.user_stack_id, &sample.user_stack);
         if (user_error) return user_error;
-        const int kernel_error = ReadStackTrace(
+        return ReadStackTrace(
             stack_map.fd, sample.kernel_stack_id, &sample.kernel_stack);
-        if (kernel_error) return kernel_error;
-        snapshot->profiling.on_cpu.push_back(std::move(sample));
-        return 0;
       });
 }
 
@@ -505,7 +510,8 @@ int ReadOffCpuMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
   MapDescriptor stack_map;
   const int error = FindStackMap(loaded, "offcpu_stack_traces", &stack_map);
   if (error) return error;
-  return ReadPerCpuHash<OffCpuKey, OffCpuValue>(
+  auto& records = snapshot->profiling.off_cpu;
+  const int aggregate_error = ReadPerCpuHash<OffCpuKey, OffCpuValue>(
       loaded, "offcpu_aggregate", 8192,
       [&](const OffCpuKey& key, const std::vector<OffCpuValue>& per_cpu) {
         OffCpuProfileSample sample;
@@ -518,11 +524,18 @@ int ReadOffCpuMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
             return -EOVERFLOW;
           }
         }
-        const int stack_error = ReadStackTrace(
-            stack_map.fd, sample.kernel_stack_id, &sample.kernel_stack);
-        if (stack_error) return stack_error;
-        snapshot->profiling.off_cpu.push_back(std::move(sample));
+        if (sample.samples == 0) {
+          return sample.total_duration_ns == 0 ? 0 : -EAGAIN;
+        }
+        records.push_back(std::move(sample));
         return 0;
+      });
+  if (aggregate_error) return aggregate_error;
+  return detail::MaterializeProfileTop(
+      &records, detail::OffCpuRanksBefore,
+      [&](OffCpuProfileSample& sample) {
+        return ReadStackTrace(stack_map.fd, sample.kernel_stack_id,
+                              &sample.kernel_stack);
       });
 }
 

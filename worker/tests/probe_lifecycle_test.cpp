@@ -534,6 +534,55 @@ void TestSchedulerRankingNoWrapAndStableTop() {
   REQUIRE(ties.empty());
 }
 
+void TestBoundedProfileStackMaterialization() {
+  using monitor::diagnostics::detail::MaterializeProfileTop;
+  using monitor::diagnostics::detail::OnCpuRanksBefore;
+  using monitor::diagnostics::detail::OffCpuRanksBefore;
+  std::vector<OnCpuProfileSample> on_cpu;
+  for (std::uint32_t id = 40; id > 0; --id) {
+    OnCpuProfileSample sample;
+    sample.tgid = id;
+    sample.pid = id;
+    sample.samples = 10;
+    on_cpu.push_back(sample);
+  }
+  auto reverse = on_cpu;
+  std::reverse(reverse.begin(), reverse.end());
+  int reads = 0;
+  const auto materialize_on = [&](OnCpuProfileSample& sample) {
+    ++reads;
+    sample.kernel_stack.push_back(sample.pid);
+    return 0;
+  };
+  REQUIRE(MaterializeProfileTop(&on_cpu, OnCpuRanksBefore, materialize_on) == 0);
+  REQUIRE(reads == 20 && on_cpu.size() == 20);
+  reads = 0;
+  REQUIRE(MaterializeProfileTop(&reverse, OnCpuRanksBefore, materialize_on) == 0);
+  REQUIRE(reads == 20 && reverse.size() == 20);
+  for (std::size_t i = 0; i < on_cpu.size(); ++i) {
+    REQUIRE(on_cpu[i].pid == i + 1);
+    REQUIRE(reverse[i].pid == on_cpu[i].pid);
+    REQUIRE(reverse[i].kernel_stack == on_cpu[i].kernel_stack);
+  }
+  std::vector<OffCpuProfileSample> off_cpu;
+  for (std::uint32_t id = 40; id > 0; --id) {
+    OffCpuProfileSample sample;
+    sample.pid = id;
+    sample.total_duration_ns = 3 * id;
+    sample.samples = 100 - id;
+    off_cpu.push_back(sample);
+  }
+  reads = 0;
+  REQUIRE(MaterializeProfileTop(
+              &off_cpu, OffCpuRanksBefore,
+              [&](OffCpuProfileSample& sample) {
+                ++reads;
+                REQUIRE(sample.pid == static_cast<std::uint32_t>(41 - reads));
+                return reads == 3 ? -ENOENT : 0;
+              }) == -ENOENT);
+  REQUIRE(reads == 3 && off_cpu.size() == 20);
+}
+
 }  // namespace
 
 int main() {
@@ -552,5 +601,6 @@ int main() {
   TestCounterOverflowIsNotTelemetry();
   TestBlockCounterPlausibility();
   TestSchedulerRankingNoWrapAndStableTop();
+  TestBoundedProfileStackMaterialization();
   std::cout << "PASS deterministic probe reconciliation and native error-path tests (no live kernel measurements)\n";
 }

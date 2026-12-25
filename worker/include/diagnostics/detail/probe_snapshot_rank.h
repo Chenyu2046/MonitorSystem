@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <utility>
+#include <tuple>
 #include <vector>
 
 #include "diagnostics/diagnostic_snapshot.h"
@@ -28,6 +29,23 @@ inline bool SchedulerRanksBefore(const SchedulerDiagnosticSample& left,
   return left.pid < right.pid;
 }
 
+inline bool OnCpuRanksBefore(const OnCpuProfileSample& left,
+                              const OnCpuProfileSample& right) {
+  if (left.samples != right.samples) return left.samples > right.samples;
+  return std::tie(left.tgid, left.pid, left.user_stack_id, left.kernel_stack_id) <
+         std::tie(right.tgid, right.pid, right.user_stack_id, right.kernel_stack_id);
+}
+
+inline bool OffCpuRanksBefore(const OffCpuProfileSample& left,
+                               const OffCpuProfileSample& right) {
+  if (left.total_duration_ns != right.total_duration_ns) {
+    return left.total_duration_ns > right.total_duration_ns;
+  }
+  if (left.samples != right.samples) return left.samples > right.samples;
+  return std::tie(left.pid, left.kernel_stack_id) <
+         std::tie(right.pid, right.kernel_stack_id);
+}
+
 // BPF hash iteration order is unspecified. Select the same bounded set
 // independent of iteration order, and avoid a full sort for large maps.
 template <typename Sample, typename Compare>
@@ -41,6 +59,21 @@ void KeepTopDiagnostics(std::vector<Sample>* samples, Compare compare,
   std::partial_sort(samples->begin(), samples->begin() + size,
                     samples->end(), compare);
   samples->resize(size);
+}
+
+// Resolve stacks only after selecting the top records that will actually
+// cross the Worker protobuf boundary. The caller stages each probe's data,
+// discarding all of its records on any materialization failure.
+template <typename Sample, typename Compare, typename Materialize>
+int MaterializeProfileTop(std::vector<Sample>* samples, Compare compare,
+                          Materialize materialize,
+                          std::size_t limit = kDiagnosisTopCount) {
+  KeepTopDiagnostics(samples, compare, limit);
+  for (auto& sample : *samples) {
+    const int error = materialize(sample);
+    if (error) return error;
+  }
+  return 0;
 }
 
 }  // namespace monitor::diagnostics::detail
