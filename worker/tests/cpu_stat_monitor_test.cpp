@@ -5,8 +5,12 @@
 
 #include <cassert>
 #include <cstdint>
+#include <array>
+#include <cstring>
+#include <string>
 
 #include "monitor/cpu_stat_monitor.h"
+#include "monitor/cpu_mmap_snapshot.h"
 
 namespace {
 
@@ -68,11 +72,99 @@ void TestCounterResetDoesNotUnderflow() {
   assert(recovered_delta.total == 100);
 }
 
+cpu_stat RawCpu(const char* name, std::uint64_t value = 1) {
+  cpu_stat raw{};
+  std::strncpy(raw.cpu_name, name, sizeof(raw.cpu_name) - 1);
+  raw.user = value;
+  return raw;
+}
+
+void TestCpuNameBoundsAndCapacity() {
+  using namespace monitor::cpu_mmap_detail;
+  assert(SupportedCpuCapacity(1));
+  assert(SupportedCpuCapacity(256));
+  assert(!SupportedCpuCapacity(0));
+  assert(!SupportedCpuCapacity(-1));
+  assert(!SupportedCpuCapacity(257));
+  assert(ParseCpuName(RawCpu("cpu0").cpu_name) == std::string("cpu0"));
+  assert(ParseCpuName(RawCpu("cpu1024").cpu_name) == std::string("cpu1024"));
+  for (const auto* bad : {"", "cpu", "cpu-1", "cpu+1", "cpu01", "cpu1x",
+                           "cpu 2", "cpu2147483648", "CPU0", "all"}) {
+    assert(!ParseCpuName(RawCpu(bad).cpu_name));
+  }
+  cpu_stat unterminated{};
+  std::memset(unterminated.cpu_name, 'a', sizeof(unterminated.cpu_name));
+  assert(!ParseCpuName(unterminated.cpu_name));
+}
+
+void TestCpuSnapshotValidationAndBoundedRetry() {
+  using namespace monitor::cpu_mmap_detail;
+  std::vector<NamedCpuRecord<cpu_stat>> output;
+  std::array<cpu_stat, 4> image{
+      RawCpu("cpu0", 10), RawCpu("cpu1024", 20), {}, RawCpu("cpu9", 999)};
+  const auto read = [&image](std::size_t index) {
+    assert(index < image.size());
+    return image[index];
+  };
+  assert(ReadStableCpuSnapshot<cpu_stat>(read, &output) == monitor::CollectStatus::kOk);
+  assert(output.size() == 2);
+  assert(output[1].name == "cpu1024");  // stale bytes after sentinel ignored
+  image[1] = RawCpu("cpu0");
+  assert(ReadStableCpuSnapshot<cpu_stat>(read, &output) == monitor::CollectStatus::kError);
+  assert(output.size() == 2 && output[1].name == "cpu1024");
+  image[1] = RawCpu("bad");
+  assert(ReadStableCpuSnapshot<cpu_stat>(read, &output) == monitor::CollectStatus::kError);
+  std::memset(image[1].cpu_name, 'x', sizeof(image[1].cpu_name));
+  assert(ReadStableCpuSnapshot<cpu_stat>(read, &output) == monitor::CollectStatus::kError);
+  image[0] = {};
+  assert(ReadStableCpuSnapshot<cpu_stat>(read, &output) == monitor::CollectStatus::kError);
+
+  unsigned copies = 0;
+  const auto changing = [&copies](std::size_t index) {
+    if (index != 0) return cpu_stat{};
+    return RawCpu("cpu0", ++copies);
+  };
+  assert(ReadStableCpuSnapshot<cpu_stat>(changing, &output) ==
+         monitor::CollectStatus::kNotReady);
+  assert(copies == 2 * kSnapshotAttempts);
+  assert(output[1].name == "cpu1024");
+
+  copies = 0;
+  const auto settles = [&copies](std::size_t index) {
+    if (index != 0) return cpu_stat{};
+    const auto value = ++copies == 1 ? 10 : 20;
+    return RawCpu("cpu0", value);
+  };
+  assert(ReadStableCpuSnapshot<cpu_stat>(settles, &output) ==
+         monitor::CollectStatus::kOk);
+  assert(copies == 4);
+  assert(output.size() == 1 && output[0].raw.user == 20);
+}
+
+void TestFullMmapPrefixAtCapacity() {
+  using namespace monitor::cpu_mmap_detail;
+  std::vector<NamedCpuRecord<cpu_stat>> output;
+  std::size_t reads = 0;
+  const auto full = [&reads](std::size_t index) {
+    assert(index < kMaxCpus);
+    ++reads;
+    return RawCpu(("cpu" + std::to_string(index + 100)).c_str());
+  };
+  assert(ReadStableCpuSnapshot<cpu_stat>(full, &output) ==
+         monitor::CollectStatus::kOk);
+  assert(reads == 2 * kMaxCpus);
+  assert(output.size() == kMaxCpus);
+  assert(output.back().name == "cpu355");
+}
+
 }  // namespace
 
 int main() {
   TestLargeCountersKeepSmallDeltasExact();
   TestZeroDeltaIsNotReportable();
   TestCounterResetDoesNotUnderflow();
+  TestCpuNameBoundsAndCapacity();
+  TestCpuSnapshotValidationAndBoundedRetry();
+  TestFullMmapPrefixAtCapacity();
   return 0;
 }
