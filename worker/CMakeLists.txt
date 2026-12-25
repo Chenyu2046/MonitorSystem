@@ -156,6 +156,11 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME probe_lifecycle_test COMMAND probe_lifecycle_test)
 
+    add_executable(bpf_counter_contract_test tests/bpf_counter_contract_test.cpp)
+    add_test(NAME bpf_counter_contract_test COMMAND bpf_counter_contract_test)
+    add_executable(bpf_block_io_contract_test tests/bpf_block_io_contract_test.cpp)
+    add_test(NAME bpf_block_io_contract_test COMMAND bpf_block_io_contract_test)
+
     add_executable(probe_map_traversal_test tests/probe_map_traversal_test.cpp)
     target_include_directories(probe_map_traversal_test PRIVATE
         ${PROJECT_SOURCE_DIR}/worker/include
@@ -225,6 +230,8 @@ if(BUILD_TESTING)
         probe_lifecycle_test
         probe_map_traversal_test
         observability_state_regression_test
+        bpf_counter_contract_test
+        bpf_block_io_contract_test
     )
 
     find_program(MONITOR_PYTHON3_EXECUTABLE NAMES python3)
@@ -237,11 +244,11 @@ if(BUILD_TESTING)
             COMMAND ${MONITOR_PYTHON3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/probe_experiment_cli_test.py
                 $<TARGET_FILE:worker> ${PROBE_CLI_FLAGS})
-        add_test(NAME probe_evidence_report_tests
+        add_test(NAME probe_experiment_python_tests
             COMMAND ${MONITOR_PYTHON3_EXECUTABLE} -m unittest discover
                 -s ${PROJECT_SOURCE_DIR}/benchmark/probe_reliability
-                -p test_report.py)
-        set_tests_properties(probe_experiment_cli_test probe_evidence_report_tests
+                -p 'test_*.py')
+        set_tests_properties(probe_experiment_cli_test probe_experiment_python_tests
             PROPERTIES ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1" TIMEOUT 30)
     endif()
 
