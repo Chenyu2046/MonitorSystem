@@ -819,6 +819,19 @@ bool MonitorPusher::SendWithRetry(const monitor::proto::MonitorInfo& info) {
   grpc::StatusCode final_code = grpc::StatusCode::UNKNOWN;
   const auto log_total = [&](bool success) {
     const auto total_us = perf::ElapsedUs(total_start);
+    if (diagnostic_log_enabled_ && running_.load()) {
+      std::ostringstream line;
+      line.imbue(std::locale::classic());
+      line << "[KernScopeRpc] sample_sequence=" << info.sample_sequence()
+           << " success=" << success
+           << " monotonic_ns=" << MonotonicNanoseconds()
+           << " grpc_code=" << static_cast<int>(final_code)
+           << " retry_count=" << retry_count
+           << " rpc_total_us=" << total_us;
+      EmitExperimentRecord(line.str());
+    }
+    // A terminal success is the RPC acknowledgement, not MySQL persistence.
+    // Cancellation during shutdown is not evidence of a traffic failure.
     const bool slow = perf::IsSlow(
         total_us, perf::GetConfig().slow_worker_rpc_ms);
     if (!perf::PerfTraceEnabled() && !slow) return;
