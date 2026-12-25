@@ -9,6 +9,7 @@
  */
 
 #include "diagnostics/probe_controller.h"
+#include "diagnostics/detail/probe_map_traversal.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -144,30 +145,86 @@ int PointerError(const void* pointer) {
   return static_cast<int>(libbpf_get_error(pointer));
 }
 
-/**
- * @brief 从 BPF stack map 读取 stack id 对应的地址序列。
- * @return 成功读取且至少可遍历 map 时返回 true；0 地址作为序列结束。
- */
-bool ReadStackTrace(int map_fd, std::int32_t stack_id,
-                    std::vector<std::uint64_t>* addresses) {
-  if (!addresses || stack_id < 0 || map_fd < 0) {
-    return false;
+// libbpf versions may return a negative errno directly, or -1 and errno.
+int CallError(int rc) {
+  if (rc == 0) return 0;
+  if (rc == -1 && errno) return -errno;
+  return rc < 0 ? rc : -EIO;
+}
+
+int LookupMap(int map_fd, const void* key, void* value) {
+  errno = 0;
+  return CallError(bpf_map_lookup_elem(map_fd, key, value));
+}
+
+struct MapDescriptor {
+  int fd = -1;
+  std::uint32_t max_entries = 0;
+};
+
+// The buffers below use a C++ description of the BPF object ABI. Reject stale
+// or mismatched user-configured object files before passing any buffer to BPF.
+int FindTypedMap(const LoadedProbe& loaded, const char* name,
+                 bpf_map_type type, std::size_t key_size,
+                 std::size_t value_size, std::uint32_t entry_limit,
+                 MapDescriptor* result) {
+  auto* map = bpf_object__find_map_by_name(loaded.object.get(), name);
+  if (!map) return -ENOENT;
+  const int fd = bpf_map__fd(map);
+  if (fd < 0) return fd;
+  if (bpf_map__type(map) != type || bpf_map__key_size(map) != key_size ||
+      bpf_map__value_size(map) != value_size) {
+    return -EPROTO;
   }
+  const auto max_entries = bpf_map__max_entries(map);
+  if (max_entries == 0 || max_entries > entry_limit) return -E2BIG;
+  *result = {fd, max_entries};
+  return 0;
+}
+
+template <typename Key, typename Value, typename Consume>
+int ReadPerCpuHash(const LoadedProbe& loaded, const char* name,
+                   std::uint32_t entry_limit, Consume consume) {
+  // Per-CPU syscall values are padded to 8 bytes; these ABI structs already
+  // meet that stride. A different-sized map is rejected by FindTypedMap.
+  static_assert(sizeof(Value) % 8 == 0, "BPF per-CPU value stride");
+  MapDescriptor map;
+  const int error = FindTypedMap(loaded, name, BPF_MAP_TYPE_LRU_PERCPU_HASH,
+                                 sizeof(Key), sizeof(Value), entry_limit, &map);
+  if (error) return error;
+  const int possible_cpus = libbpf_num_possible_cpus();
+  if (possible_cpus <= 0) return possible_cpus < 0 ? possible_cpus : -EINVAL;
+  std::vector<Value> per_cpu(static_cast<std::size_t>(possible_cpus));
+  return detail::TraverseBoundedHash<Key>(
+      map.max_entries,
+      [&](const Key* cursor, Key* next) {
+        errno = 0;
+        return CallError(bpf_map_get_next_key(map.fd, cursor, next));
+      },
+      [&](const Key& key) {
+        const int lookup_error = LookupMap(map.fd, &key, per_cpu.data());
+        if (lookup_error) return lookup_error;
+        return consume(key, per_cpu);
+      });
+}
+
+/** A negative stack id is a legitimate failed kernel stack capture. Preserve
+ * the count with no addresses; a failed lookup of a positive id is different. */
+int ReadStackTrace(int map_fd, std::int32_t stack_id,
+                   std::vector<std::uint64_t>* addresses) {
+  if (!addresses || map_fd < 0) return -EINVAL;
+  addresses->clear();
+  if (stack_id < 0) return 0;
 
   std::array<std::uint64_t, kMaxProfileStackDepth> values{};
-  if (bpf_map_lookup_elem(map_fd, &stack_id, values.data()) != 0) {
-    return false;
-  }
-
-  addresses->clear();
+  const int error = LookupMap(map_fd, &stack_id, values.data());
+  if (error) return error;
   addresses->reserve(kMaxProfileStackDepth);
   for (const auto address : values) {
-    if (address == 0) {
-      break;
-    }
+    if (address == 0) break;
     addresses->push_back(address);
   }
-  return true;
+  return 0;
 }
 
 const char* ObjectName(ProbeKind kind) {
@@ -299,46 +356,32 @@ bool LoadProbe(const std::string& object_dir, ProbeKind kind, int sample_hz,
   return true;
 }
 
-bool ReadTcpMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
-  const int map_fd =
-      bpf_object__find_map_fd_by_name(loaded.object.get(), "tcp_diag_map");
-  const int possible_cpus = libbpf_num_possible_cpus();
-  if (map_fd < 0 || possible_cpus <= 0) {
-    return false;
-  }
-
-  std::vector<TcpValue> per_cpu(static_cast<std::size_t>(possible_cpus));
-  TcpKey current_key{};
-  TcpKey next_key{};
-  const void* key = nullptr;
-  while (bpf_map_get_next_key(map_fd, key, &next_key) == 0) {
-    if (bpf_map_lookup_elem(map_fd, &next_key, per_cpu.data()) != 0) {
-      return false;
-    }
-    std::uint64_t retransmissions = 0;
-    for (const auto& value : per_cpu) {
-      retransmissions += value.retransmissions;
-    }
-    snapshot->tcp.push_back({next_key.tgid, next_key.pid, retransmissions});
-    current_key = next_key;
-    key = &current_key;
-  }
-  return true;
+int ReadTcpMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
+  return ReadPerCpuHash<TcpKey, TcpValue>(
+      loaded, "tcp_diag_map", 1024,
+      [&](const TcpKey& key, const std::vector<TcpValue>& per_cpu) {
+        std::uint64_t retransmissions = 0;
+        for (const auto& value : per_cpu) {
+          retransmissions += value.retransmissions;
+        }
+        snapshot->tcp.push_back({key.tgid, key.pid, retransmissions});
+        return 0;
+      });
 }
 
-bool ReadBlockMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
-  const int map_fd =
-      bpf_object__find_map_fd_by_name(loaded.object.get(), "block_io_stats_map");
+int ReadBlockMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
+  static_assert(sizeof(BlockValue) % 8 == 0, "BPF per-CPU value stride");
+  MapDescriptor map;
+  const int map_error = FindTypedMap(
+      loaded, "block_io_stats_map", BPF_MAP_TYPE_PERCPU_ARRAY,
+      sizeof(std::uint32_t), sizeof(BlockValue), 1, &map);
+  if (map_error) return map_error;
   const int possible_cpus = libbpf_num_possible_cpus();
-  if (map_fd < 0 || possible_cpus <= 0) {
-    return false;
-  }
-
+  if (possible_cpus <= 0) return possible_cpus < 0 ? possible_cpus : -EINVAL;
   std::vector<BlockValue> per_cpu(static_cast<std::size_t>(possible_cpus));
   std::uint32_t zero = 0;
-  if (bpf_map_lookup_elem(map_fd, &zero, per_cpu.data()) != 0) {
-    return false;
-  }
+  const int error = LookupMap(map.fd, &zero, per_cpu.data());
+  if (error) return error;
 
   BlockIoDiagnosticSample sample;
   for (const auto& value : per_cpu) {
@@ -351,35 +394,23 @@ bool ReadBlockMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
     }
   }
   snapshot->block_io.push_back(sample);
-  return true;
+  return 0;
 }
 
-bool ReadSchedulerMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
-  const int map_fd =
-      bpf_object__find_map_fd_by_name(loaded.object.get(), "sched_stats_map");
-  const int possible_cpus = libbpf_num_possible_cpus();
-  if (map_fd < 0 || possible_cpus <= 0) {
-    return false;
-  }
-
-  std::vector<SchedulerValue> per_cpu(static_cast<std::size_t>(possible_cpus));
-  std::uint32_t current_key = 0;
-  std::uint32_t next_key = 0;
-  const void* key = nullptr;
-  while (bpf_map_get_next_key(map_fd, key, &next_key) == 0) {
-    if (bpf_map_lookup_elem(map_fd, &next_key, per_cpu.data()) != 0) {
-      return false;
-    }
-    SchedulerDiagnosticSample sample;
-    sample.pid = next_key;
-    for (const auto& value : per_cpu) {
-      sample.switches += value.switches;
-      sample.wakeups += value.wakeups;
-    }
-    snapshot->scheduler.push_back(sample);
-    current_key = next_key;
-    key = &current_key;
-  }
+int ReadSchedulerMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
+  const int error = ReadPerCpuHash<std::uint32_t, SchedulerValue>(
+      loaded, "sched_stats_map", 4096,
+      [&](std::uint32_t key, const std::vector<SchedulerValue>& per_cpu) {
+        SchedulerDiagnosticSample sample;
+        sample.pid = key;
+        for (const auto& value : per_cpu) {
+          sample.switches += value.switches;
+          sample.wakeups += value.wakeups;
+        }
+        snapshot->scheduler.push_back(sample);
+        return 0;
+      });
+  if (error) return error;
   std::sort(snapshot->scheduler.begin(), snapshot->scheduler.end(),
             [](const auto& left, const auto& right) {
               return left.switches + left.wakeups >
@@ -389,77 +420,61 @@ bool ReadSchedulerMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
   if (snapshot->scheduler.size() > kMaxSchedulerSamples) {
     snapshot->scheduler.resize(kMaxSchedulerSamples);
   }
-  return true;
+  return 0;
 }
 
-bool ReadOnCpuMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
-  const int map_fd =
-      bpf_object__find_map_fd_by_name(loaded.object.get(), "oncpu_stack_counts");
-  const int stack_map_fd =
-      bpf_object__find_map_fd_by_name(loaded.object.get(), "oncpu_stack_traces");
-  const int possible_cpus = libbpf_num_possible_cpus();
-  if (map_fd < 0 || possible_cpus <= 0) {
-    return false;
-  }
-
-  std::vector<OnCpuValue> per_cpu(static_cast<std::size_t>(possible_cpus));
-  OnCpuKey current_key{};
-  OnCpuKey next_key{};
-  const void* key = nullptr;
-  while (bpf_map_get_next_key(map_fd, key, &next_key) == 0) {
-    if (bpf_map_lookup_elem(map_fd, &next_key, per_cpu.data()) != 0) {
-      return false;
-    }
-    OnCpuProfileSample sample;
-    sample.tgid = next_key.tgid;
-    sample.pid = next_key.pid;
-    sample.user_stack_id = next_key.user_stack_id;
-    sample.kernel_stack_id = next_key.kernel_stack_id;
-    for (const auto& value : per_cpu) {
-      sample.samples += value.samples;
-    }
-    ReadStackTrace(stack_map_fd, sample.user_stack_id, &sample.user_stack);
-    ReadStackTrace(stack_map_fd, sample.kernel_stack_id,
-                   &sample.kernel_stack);
-    snapshot->profiling.on_cpu.push_back(sample);
-    current_key = next_key;
-    key = &current_key;
-  }
-  return true;
+int FindStackMap(const LoadedProbe& loaded, const char* name,
+                 MapDescriptor* result) {
+  return FindTypedMap(loaded, name, BPF_MAP_TYPE_STACK_TRACE,
+                      sizeof(std::uint32_t),
+                      sizeof(std::uint64_t) * kMaxProfileStackDepth,
+                      16384, result);
 }
 
-bool ReadOffCpuMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
-  const int map_fd =
-      bpf_object__find_map_fd_by_name(loaded.object.get(), "offcpu_aggregate");
-  const int stack_map_fd =
-      bpf_object__find_map_fd_by_name(loaded.object.get(), "offcpu_stack_traces");
-  const int possible_cpus = libbpf_num_possible_cpus();
-  if (map_fd < 0 || possible_cpus <= 0) {
-    return false;
-  }
+int ReadOnCpuMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
+  MapDescriptor stack_map;
+  const int error = FindStackMap(loaded, "oncpu_stack_traces", &stack_map);
+  if (error) return error;
+  return ReadPerCpuHash<OnCpuKey, OnCpuValue>(
+      loaded, "oncpu_stack_counts", 4096,
+      [&](const OnCpuKey& key, const std::vector<OnCpuValue>& per_cpu) {
+        OnCpuProfileSample sample;
+        sample.tgid = key.tgid;
+        sample.pid = key.pid;
+        sample.user_stack_id = key.user_stack_id;
+        sample.kernel_stack_id = key.kernel_stack_id;
+        for (const auto& value : per_cpu) sample.samples += value.samples;
+        const int user_error = ReadStackTrace(
+            stack_map.fd, sample.user_stack_id, &sample.user_stack);
+        if (user_error) return user_error;
+        const int kernel_error = ReadStackTrace(
+            stack_map.fd, sample.kernel_stack_id, &sample.kernel_stack);
+        if (kernel_error) return kernel_error;
+        snapshot->profiling.on_cpu.push_back(std::move(sample));
+        return 0;
+      });
+}
 
-  std::vector<OffCpuValue> per_cpu(static_cast<std::size_t>(possible_cpus));
-  OffCpuKey current_key{};
-  OffCpuKey next_key{};
-  const void* key = nullptr;
-  while (bpf_map_get_next_key(map_fd, key, &next_key) == 0) {
-    if (bpf_map_lookup_elem(map_fd, &next_key, per_cpu.data()) != 0) {
-      return false;
-    }
-    OffCpuProfileSample sample;
-    sample.pid = next_key.pid;
-    sample.kernel_stack_id = next_key.kernel_stack_id;
-    for (const auto& value : per_cpu) {
-      sample.total_duration_ns += value.total_duration_ns;
-      sample.samples += value.samples;
-    }
-    ReadStackTrace(stack_map_fd, sample.kernel_stack_id,
-                   &sample.kernel_stack);
-    snapshot->profiling.off_cpu.push_back(sample);
-    current_key = next_key;
-    key = &current_key;
-  }
-  return true;
+int ReadOffCpuMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
+  MapDescriptor stack_map;
+  const int error = FindStackMap(loaded, "offcpu_stack_traces", &stack_map);
+  if (error) return error;
+  return ReadPerCpuHash<OffCpuKey, OffCpuValue>(
+      loaded, "offcpu_aggregate", 8192,
+      [&](const OffCpuKey& key, const std::vector<OffCpuValue>& per_cpu) {
+        OffCpuProfileSample sample;
+        sample.pid = key.pid;
+        sample.kernel_stack_id = key.kernel_stack_id;
+        for (const auto& value : per_cpu) {
+          sample.total_duration_ns += value.total_duration_ns;
+          sample.samples += value.samples;
+        }
+        const int stack_error = ReadStackTrace(
+            stack_map.fd, sample.kernel_stack_id, &sample.kernel_stack);
+        if (stack_error) return stack_error;
+        snapshot->profiling.off_cpu.push_back(std::move(sample));
+        return 0;
+      });
 }
 
 #endif  // ENABLE_EBPF
@@ -503,25 +518,19 @@ class NativeBackend final : public ProbeController::Backend {
 #ifdef ENABLE_EBPF
     const auto& loaded = probes_[Position(kind)];
     if (!loaded.object) return -ENODEV;
-    bool ok = false;
     switch (kind) {
       case ProbeKind::kTcp:
-        ok = ReadTcpMap(loaded, snapshot);
-        break;
+        return ReadTcpMap(loaded, snapshot);
       case ProbeKind::kBlockIo:
-        ok = ReadBlockMap(loaded, snapshot);
-        break;
+        return ReadBlockMap(loaded, snapshot);
       case ProbeKind::kScheduler:
-        ok = ReadSchedulerMap(loaded, snapshot);
-        break;
+        return ReadSchedulerMap(loaded, snapshot);
       case ProbeKind::kOnCpuProfile:
-        ok = ReadOnCpuMap(loaded, snapshot);
-        break;
+        return ReadOnCpuMap(loaded, snapshot);
       case ProbeKind::kOffCpuProfile:
-        ok = ReadOffCpuMap(loaded, snapshot);
-        break;
+        return ReadOffCpuMap(loaded, snapshot);
     }
-    return ok ? 0 : -EIO;
+    return -EINVAL;
 #else
     (void)kind;
     (void)snapshot;
