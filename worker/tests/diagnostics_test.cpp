@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <set>
 #include <utility>
 
 #include "diagnostics/anomaly_detector.h"
@@ -239,8 +240,9 @@ void TestProbeController() {
   assert(controller.DesiredProbes().count(ProbeKind::kBlockIo) == 1);
   assert(controller.DesiredProbes().count(ProbeKind::kScheduler) == 1);
   DiagnosticSnapshot snapshot;
-  assert(controller.CollectSnapshot(&snapshot));
+  assert(!controller.CollectSnapshot(&snapshot));
   assert(!controller.Status(ProbeKind::kTcp).attached);
+  assert(!controller.Status(ProbeKind::kTcp).snapshot_ok);
 
   const auto start = ProfileSession::Clock::now();
   assert(!controller.Apply(ObservabilityState::kProfiling, ProfileType::kOnCpu,
@@ -249,6 +251,55 @@ void TestProbeController() {
   assert(!controller.Apply(ObservabilityState::kProfiling, ProfileType::kOnCpu,
                            start + std::chrono::seconds(31)));
   assert(controller.DesiredProbes().count(ProbeKind::kOnCpuProfile) == 0);
+}
+
+// Port the policy comparison from the earlier eefbb28 experiment. This
+// unprivileged target verifies requested state only: no attach or savings claim.
+void TestAlwaysOnProbeBaseline() {
+  const std::set<ProbeKind> diagnostic_probes{
+      ProbeKind::kTcp, ProbeKind::kBlockIo, ProbeKind::kScheduler};
+
+  ProbeController adaptive;
+  assert(!adaptive.Apply(ObservabilityState::kDiagnostic));
+  assert(adaptive.DesiredProbes() == diagnostic_probes);
+
+  ProbeController always_on({}, 49, 30, DiagnosticProbeMode::kAlwaysOn);
+  assert(!always_on.Apply(ObservabilityState::kNormal));
+  assert(always_on.DesiredProbes() == diagnostic_probes);
+  assert(always_on.Status(ProbeKind::kTcp).requested);
+  assert(!always_on.Status(ProbeKind::kTcp).attached);
+  for (const auto state : {ObservabilityState::kSuspect,
+                           ObservabilityState::kDiagnostic,
+                           ObservabilityState::kCooldown}) {
+    assert(!always_on.Apply(state));
+    assert(always_on.DesiredProbes() == diagnostic_probes);
+  }
+
+  const auto start = ProfileSession::Clock::now();
+  assert(!always_on.Apply(ObservabilityState::kProfiling, ProfileType::kOffCpu, start));
+  assert(always_on.DesiredProbes().count(ProbeKind::kOffCpuProfile) == 1);
+  assert(!always_on.Apply(ObservabilityState::kProfiling, ProfileType::kOffCpu,
+                          start + std::chrono::seconds(31)));
+  assert(always_on.DesiredProbes() == diagnostic_probes);
+  assert(!always_on.Apply(ObservabilityState::kNormal));
+  assert(always_on.DesiredProbes() == diagnostic_probes);
+
+  ProbeController isolated({}, 49, 30, DiagnosticProbeMode::kAlwaysOn, false);
+  assert(!isolated.Apply(ObservabilityState::kProfiling));
+  assert(isolated.DesiredProbes() == diagnostic_probes);
+  assert(!isolated.Status(ProbeKind::kOnCpuProfile).requested);
+  assert(!isolated.Status(ProbeKind::kOffCpuProfile).requested);
+
+  always_on.Reset();
+  assert(always_on.DesiredProbes().empty());
+  for (const auto kind : diagnostic_probes) {
+    assert(!always_on.Status(kind).requested);
+    assert(!always_on.Status(kind).attached);
+  }
+  // Stop is idempotent; restarting the same baseline can request probes again.
+  always_on.Reset();
+  assert(!always_on.Apply(ObservabilityState::kNormal));
+  assert(always_on.DesiredProbes() == diagnostic_probes);
 }
 
 /** @brief 验证 profiling session start/expire/close 幂等行为。 */
@@ -447,6 +498,7 @@ int main() {
   TestStateMachineTransitions();
   TestRecoveryHysteresis();
   TestProbeController();
+  TestAlwaysOnProbeBaseline();
   TestProfileSession();
   TestSymbolizerFallback();
   TestProfileStackFrames();

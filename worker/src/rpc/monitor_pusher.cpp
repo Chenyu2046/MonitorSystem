@@ -465,6 +465,11 @@ void MonitorPusher::Stop() {
   if (thread_ && thread_->joinable()) {
     thread_->join();
   }
+  // Only the joined collection thread ever touches ProbeController. Release
+  // kernel links now, rather than waiting for MonitorPusher's destructor or
+  // potentially slow sender teardown. Always-on NORMAL is intentionally not a
+  // substitute for shutdown: it would keep the three baseline probes alive.
+  probe_controller_.Reset();
   send_queue_.Close();
   if (sender_thread_ && sender_thread_->joinable()) {
     sender_thread_->join();
