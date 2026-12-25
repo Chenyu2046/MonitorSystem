@@ -25,7 +25,8 @@ namespace cpu_softirq_detail {
 using Counters = std::array<std::uint64_t, 10>;
 using Rates = std::array<double, 10>;
 
-/** @brief 将两次累计计数转换为 events/s；reset/无效时间窗返回 false。 */
+/** @brief 将两次累计计数转换为 events/s；reset、无效时间窗或无法用
+ * protobuf float 表示的速率返回 false，且不改写输出。 */
 bool ComputeRates(const Counters& current, const Counters& previous,
                   double seconds, Rates* rates);
 

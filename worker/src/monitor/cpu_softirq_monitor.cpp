@@ -5,6 +5,8 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -17,11 +19,19 @@ namespace cpu_softirq_detail {
 
 bool ComputeRates(const Counters& current, const Counters& previous,
                   double seconds, Rates* rates) {
-  if (!rates || seconds <= 0) return false;
+  if (!rates || !std::isfinite(seconds) || seconds <= 0.0) return false;
+  Rates staged{};
   for (std::size_t i = 0; i < current.size(); ++i) {
     if (current[i] < previous[i]) return false;
-    (*rates)[i] = static_cast<double>(current[i] - previous[i]) / seconds;
+    const double rate = static_cast<double>(current[i] - previous[i]) / seconds;
+    // The protobuf fields use float, so even a finite double may not be
+    // representable on the wire (e.g. a corrupted near-zero interval).
+    if (!std::isfinite(rate) || rate > std::numeric_limits<float>::max()) {
+      return false;
+    }
+    staged[i] = rate;
   }
+  *rates = staged;  // never leave partial results on a late counter reset
   return true;
 }
 
