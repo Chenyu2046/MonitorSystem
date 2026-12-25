@@ -244,8 +244,12 @@ static int __init softirq_collector_init(void)
 
     /* 初始化高精度定时器 */
     timer_interval = ktime_set(1, 0);  /* 1 秒 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+    hrtimer_setup(&update_timer, timer_callback, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+#else
     hrtimer_init(&update_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
     update_timer.function = timer_callback;
+#endif
 
     /* 首次更新数据 */
     update_softirq_stats();
