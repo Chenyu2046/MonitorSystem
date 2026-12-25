@@ -15,22 +15,10 @@
 #include <unordered_map>
 
 #include "monitor/monitor_inter.h"
+#include "monitor/detail/net_dev_snapshot.h"
 #include "monitor_info.pb.h"
 
 namespace monitor {
-struct NetRawSample {
-  std::string name;
-  std::uint64_t rcv_bytes = 0;
-  std::uint64_t rcv_packets = 0;
-  std::uint64_t snd_bytes = 0;
-  std::uint64_t snd_packets = 0;
-  std::uint64_t err_in = 0;
-  std::uint64_t err_out = 0;
-  std::uint64_t drop_in = 0;
-  std::uint64_t drop_out = 0;
-};
-
-bool ParseNetDevLine(const std::string& line, NetRawSample* out);
 /**
  * @brief 维护网卡上一轮网络累计计数，用于计算接口速率。
  */

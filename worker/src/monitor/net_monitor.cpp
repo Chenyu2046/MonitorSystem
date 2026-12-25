@@ -1,58 +1,16 @@
 #include "monitor/net_monitor.h"
 
-#include <charconv>
+#include <algorithm>
 #include <chrono>
 #include <fstream>
-#include <sstream>
-#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace monitor {
 
-namespace {
-bool ParseUnsigned(std::string_view token, std::uint64_t* value) {
-  if (!value || token.empty()) return false;
-  const auto result = std::from_chars(token.data(), token.data() + token.size(),
-                                      *value);
-  return result.ec == std::errc() && result.ptr == token.data() + token.size();
-}
-}  // namespace
-
 bool NetMonitor::Init() {
   std::ifstream file("/proc/net/dev");
   return file.good();
-}
-
-bool ParseNetDevLine(const std::string& line, NetRawSample* out) {
-  if (!out) return false;
-  const auto colon = line.find(':');
-  if (colon == std::string::npos) return false;
-  NetRawSample sample;
-  std::istringstream name_stream(line.substr(0, colon));
-  if (!(name_stream >> sample.name)) return false;
-  std::string extra_name;
-  if (name_stream >> extra_name) return false;
-
-  std::istringstream values(line.substr(colon + 1));
-  std::vector<std::uint64_t> fields;
-  std::string token;
-  while (values >> token) {
-    std::uint64_t value = 0;
-    if (!ParseUnsigned(token, &value)) return false;
-    fields.push_back(value);
-  }
-  if (fields.size() != 16) return false;
-  sample.rcv_bytes = fields[0];
-  sample.rcv_packets = fields[1];
-  sample.err_in = fields[2];
-  sample.drop_in = fields[3];
-  sample.snd_bytes = fields[8];
-  sample.snd_packets = fields[9];
-  sample.err_out = fields[10];
-  sample.drop_out = fields[11];
-  *out = std::move(sample);
-  return true;
 }
 
 CollectStatus NetMonitor::UpdateOnce(
@@ -60,21 +18,15 @@ CollectStatus NetMonitor::UpdateOnce(
   if (!monitor_info) return CollectStatus::kError;
   std::ifstream file("/proc/net/dev");
   if (!file.is_open()) return CollectStatus::kError;
-  std::string line;
-  if (!std::getline(file, line) || !std::getline(file, line)) {
-    return CollectStatus::kError;
-  }
-
-  const auto now = std::chrono::steady_clock::now();
   std::vector<NetRawSample> current;
-  while (std::getline(file, line)) {
-    if (line.find_first_not_of(" \t\r\n") == std::string::npos) continue;
-    NetRawSample sample;
-    if (!ParseNetDevLine(line, &sample)) return CollectStatus::kError;
-    if (sample.name == "lo") continue;
-    current.push_back(std::move(sample));
-  }
-  if (file.bad() || current.empty()) return CollectStatus::kError;
+  if (!ReadNetDevSnapshot(file, &current)) return CollectStatus::kError;
+  current.erase(std::remove_if(current.begin(), current.end(),
+                              [](const auto& sample) {
+                                return sample.name == "lo";
+                              }),
+                current.end());
+  if (current.empty()) return CollectStatus::kError;
+  const auto now = std::chrono::steady_clock::now();
 
   bool not_ready = false;
   struct Report {
