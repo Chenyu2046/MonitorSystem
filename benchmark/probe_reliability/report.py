@@ -20,6 +20,7 @@ MODES = ("adaptive", "always-on")
 PHASES = ("warmup", "idle", "load", "recovery")
 MEASURED_PHASES = PHASES[1:]
 PROBES = frozenset({"TCP", "BLOCK_IO", "SCHEDULER"})
+ALL_PROBES = PROBES | {"ONCPU", "OFFCPU"}
 STATES = frozenset({"NORMAL", "SUSPECT", "DIAGNOSTIC", "PROFILING", "COOLDOWN"})
 BPF_OBJECTS = (
     "tcp_diag.bpf.o", "block_io_diag.bpf.o", "sched_diag.bpf.o",
@@ -150,6 +151,9 @@ def validate_environment(environment, allow_missing=False):
         value = get(environment, key, where)
         if not (allow_missing and value is None):
             digest(value, f"{where}.{key}")
+    revision = environment.get("source_revision_declared")
+    require(revision is None or isinstance(revision, str) and
+            re.fullmatch(r"[0-9a-f]{40}", revision), "invalid declared source revision")
     hashes = obj(get(environment, "bpf_sha256", where), f"{where}.bpf_sha256")
     for name, value in hashes.items():
         if not (allow_missing and value is None):
@@ -320,6 +324,8 @@ def probe_set(value, where):
 
 def validate_startup(arm):
     startup = obj(get(arm, "startup", "arm"), "arm.startup")
+    require(type(startup.get("schema_version")) is int and startup["schema_version"] == 1,
+            "unsupported Worker experiment log schema")
     require(get(startup, "probe_mode", "startup") == arm["mode"],
             "Worker startup probe_mode disagrees with planned mode")
     require(boolean(get(startup, "ebpf_compiled", "startup"), "startup.ebpf_compiled"),
@@ -361,6 +367,25 @@ def validate_observations(arm, boundaries):
         ready = boolean(get(observation, "ready", where), f"{where}.ready")
         snapshot_ok = boolean(get(observation, "snapshot_ok", where),
                               f"{where}.snapshot_ok")
+        detailed = obj(get(observation, "probe_status", where), f"{where}.probe_status")
+        require(set(detailed) == ALL_PROBES, f"{where}: missing detailed probe statuses")
+        for probe, raw in detailed.items():
+            obj(raw, f"{where}.{probe}")
+            for key, summary in (("requested", requested), ("attached", attached)):
+                require(boolean(get(raw, key, where), f"{where}.{probe}.{key}") == (probe in summary),
+                        f"{where}: detailed {probe} {key} disagrees with summary")
+            available = boolean(get(raw, "available", where), f"{where}.{probe}.available")
+            read_ok = boolean(get(raw, "snapshot_ok", where), f"{where}.{probe}.snapshot_ok")
+            retry = integer(get(raw, "retry_count", where), f"{where}.{probe}.retry_count")
+            attach_error = get(raw, "attach_error", where)
+            snapshot_error = get(raw, "snapshot_error", where)
+            require(type(attach_error) is int and type(snapshot_error) is int,
+                    f"{where}: invalid error code")
+            require(probe not in attached or available and attach_error == 0 and retry == 0,
+                    f"{where}: attached probe has contradictory error/retry status")
+            require((probe in snapshot) == (probe in attached and read_ok)
+                    and (not read_ok or snapshot_error == 0),
+                    f"{where}: detailed snapshot status contradicts summary")
         require(attached <= requested and snapshot <= attached and
                 failed == requested-attached, f"{where}: contradictory probe status")
         require(ready == (attached == requested), f"{where}: misleading ready flag")
@@ -409,6 +434,11 @@ def validate_rpc(arm, boundaries, observations=None):
         phase = string(get(row, "phase", where), f"{where}.phase")
         require(phase in PHASES or phase in ("transition", "shutdown"), f"{where}: invalid phase")
         success = boolean(get(row, "success", where), f"{where}.success")
+        code = integer(get(row, "grpc_code", where), f"{where}.grpc_code")
+        retry = integer(get(row, "retry_count", where), f"{where}.retry_count")
+        integer(get(row, "rpc_total_us", where), f"{where}.rpc_total_us")
+        require(code <= 16 and retry <= 3 and success == (code == 0),
+                f"{where}: gRPC outcome contradicts terminal status")
         require(elapsed >= latest, f"{where}: nonmonotonic RPC observation time")
         latest = elapsed
         if success:
@@ -559,6 +589,10 @@ def evaluate_arm(arm, evidence):
                 and type(arm.get("manager_exit_code")) is int and arm["manager_exit_code"] == 0,
                 "Worker/Manager did not shut down cleanly")
         env = evidence["environment"]
+        fingerprints = {key: env[key] for key in ("worker_sha256", "manager_sha256", "bpf_sha256")}
+        require(arm.get("artifact_hashes_before") == fingerprints and
+                arm.get("artifact_hashes_after") == fingerprints,
+                "per-arm binary/BPF fingerprints differ from registered artifacts")
         require(set(BPF_OBJECTS) <= set(env["bpf_sha256"]),
                 "standard BPF object fingerprints missing")
         require(arm.get("startup_records") == 1 and arm.get("manager_ready") is True
@@ -571,6 +605,14 @@ def evaluate_arm(arm, evidence):
         samples = sample_rows(arm, evidence["protocol"], env, boundaries)
         observations = validate_observations(arm, boundaries)
         stats = validate_lifecycle(arm, boundaries)
+        cleanup = arr(get(arm, "tc_cleanup", "arm"), "tc_cleanup")
+        require(len(cleanup) == 1, "exact TC cleanup unconfirmed")
+        event = obj(cleanup[0], "tc_cleanup[0]")
+        require(event.get("phase") == "shutdown" and event.get("status") == "clean"
+                and type(event.get("remaining")) is int and event["remaining"] == 0,
+                "owned TC filters not clean at shutdown")
+        validate_phase_time("shutdown", number(get(event, "elapsed_s", "tc_cleanup"),
+                                               "tc_cleanup.elapsed_s"), boundaries, "tc_cleanup")
         rpc_count = validate_rpc(arm, boundaries, arm["observations"])
         metrics = arm_metrics(arm, samples, boundaries)
         # The workload children must actually receive CPU service. A nominal

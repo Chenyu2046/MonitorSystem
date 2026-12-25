@@ -155,14 +155,16 @@ class OrderAndSampleTests(unittest.TestCase):
 def observed_arm(mode="adaptive"):
     fixture = sample_arm()
     fixture["mode"] = mode
-    fixture["startup"] = {"probe_mode": mode, "ebpf_compiled": True,
+    fixture["startup"] = {"schema_version": 1, "probe_mode": mode, "ebpf_compiled": True,
                           "stack_profiling_enabled": False,
                           "normal_interval_ms": 1000, "suspect_interval_ms": 1000,
                           "diagnostic_interval_ms": 1000,
                           "profiling_duration_sec": 15, "profiling_sample_hz": 49,
                           "cooldown_sec": 10}
     fixture.update(manager_ready=True, startup_records=1, log_parse_errors=0,
-                   workload_exit_codes=[0])
+                   workload_exit_codes=[0],
+                   tc_cleanup=[{"phase": "shutdown", "elapsed_s": 45.1,
+                                "status": "clean", "remaining": 0}])
     fixture["observations"] = []
     fixture["rpc"] = []
     sequence = 0
@@ -175,9 +177,15 @@ def observed_arm(mode="adaptive"):
                                             "sample_sequence": sequence, "state": state,
                                             "requested": probes, "attached": probes.copy(),
                                             "failed": [], "probe_snapshot_ok": probes.copy(),
-                                            "ready": True, "snapshot_ok": True})
+                                            "ready": True, "snapshot_ok": True,
+                                            "probe_status": {
+                                                p: {"requested": p in probes, "attached": p in probes,
+                                                    "available": p in probes, "snapshot_ok": True,
+                                                    "attach_error": 0, "snapshot_error": 0, "retry_count": 0}
+                                                for p in report.ALL_PROBES}})
             fixture["rpc"].append({"phase": phase, "elapsed_s": elapsed+.7,
-                                   "sample_sequence": sequence, "success": True})
+                                   "sample_sequence": sequence, "success": True,
+                                   "grpc_code": 0, "retry_count": 0, "rpc_total_us": 150})
     if mode == "always-on":
         fixture["lifecycle"] = [
             {"probe": probe, "event": event, "error": 0, "mode": mode,
@@ -290,7 +298,11 @@ def paired_study():
     for number, order in enumerate(study["protocol"]["order"], 1):
         for mode in order:
             arm = observed_arm(mode)
-            arm.update(pair=number, worker_exit_code=0, manager_exit_code=0)
+            fingerprints = {key: study["environment"][key]
+                            for key in ("worker_sha256", "manager_sha256", "bpf_sha256")}
+            arm.update(pair=number, worker_exit_code=0, manager_exit_code=0,
+                       artifact_hashes_before=copy.deepcopy(fingerprints),
+                       artifact_hashes_after=copy.deepcopy(fingerprints))
             study["arms"].append(arm)
     study["complete"] = True
     return study
@@ -447,6 +459,34 @@ class ExperimentControlTests(unittest.TestCase):
         row = next(row for row in data["arms"][0]["rpc"] if row["phase"] == "load")
         row.update(sample_sequence=99999)
         self.assertFalse(report.verify_and_summarize(data)["arms"][0]["accepted"])
+
+
+class EvidenceIntegrityTests(unittest.TestCase):
+    def test_detailed_probe_errors_cannot_claim_success(self):
+        study = paired_study()
+        arm = study["arms"][0]
+        loaded = next(row for row in arm["observations"] if row["phase"] == "load")
+        loaded["probe_status"]["TCP"]["attach_error"] = -5
+        result = report.verify_and_summarize(study)
+        self.assertFalse(result["arms"][0]["accepted"])
+        self.assertIn("contradictory", result["arms"][0]["reasons"][0])
+
+    def test_false_rpc_ack_cannot_count(self):
+        study = paired_study()
+        study["arms"][0]["rpc"][0]["grpc_code"] = 14
+        result = report.verify_and_summarize(study)
+        self.assertFalse(result["arms"][0]["accepted"])
+
+    def test_changed_artifacts_and_missing_cleanup_fail_independently(self):
+        for field, value in (("artifact_hashes_after", {}),
+                             ("tc_cleanup", []),
+                             ("tc_cleanup", [{"phase": "shutdown", "elapsed_s": 45.1,
+                                              "status": "uncertain", "remaining": 1}])):
+            with self.subTest(field=field):
+                study = paired_study()
+                study["arms"][0][field] = value
+                result = report.verify_and_summarize(study)
+                self.assertFalse(result["arms"][0]["accepted"])
 
 
 if __name__ == "__main__":
