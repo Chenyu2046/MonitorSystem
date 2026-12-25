@@ -1,6 +1,7 @@
 #include "diagnostics/probe_controller.h"
 #include "diagnostics/detail/probe_cpu_list.h"
 #include "diagnostics/detail/probe_snapshot_math.h"
+#include "diagnostics/detail/probe_snapshot_rank.h"
 
 #include <array>
 #include <cerrno>
@@ -507,6 +508,32 @@ void TestBlockCounterPlausibility() {
   REQUIRE(PlausibleBlockCounters(max, 0, 0, max, max));
 }
 
+void TestSchedulerRankingNoWrapAndStableTop() {
+  using monitor::diagnostics::detail::KeepTopDiagnostics;
+  using monitor::diagnostics::detail::SchedulerRanksBefore;
+  constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+  std::vector<SchedulerDiagnosticSample> values{
+      {3, 8, 2}, {4, max, 1}, {2, 3, 7}, {1, max, 2}};
+  // Exact sums above UINT64_MAX must rank before ordinary sums.
+  KeepTopDiagnostics(&values, SchedulerRanksBefore, 3);
+  REQUIRE(values.size() == 3);
+  REQUIRE(values[0].pid == 1 && values[1].pid == 4 &&
+          values[2].pid == 2);
+  std::vector<SchedulerDiagnosticSample> ties;
+  for (std::uint32_t id = 40; id > 0; --id) ties.push_back({id, 10, 1});
+  auto reverse = ties;
+  std::reverse(reverse.begin(), reverse.end());
+  KeepTopDiagnostics(&ties, SchedulerRanksBefore);
+  KeepTopDiagnostics(&reverse, SchedulerRanksBefore);
+  REQUIRE(ties.size() == 20 && reverse.size() == 20);
+  for (std::size_t i = 0; i < ties.size(); ++i) {
+    REQUIRE(ties[i].pid == i + 1);
+    REQUIRE(reverse[i].pid == ties[i].pid);
+  }
+  KeepTopDiagnostics(&ties, SchedulerRanksBefore, 0);
+  REQUIRE(ties.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -524,5 +551,6 @@ int main() {
   TestLoggingFailureDoesNotBreakOwnership();
   TestCounterOverflowIsNotTelemetry();
   TestBlockCounterPlausibility();
+  TestSchedulerRankingNoWrapAndStableTop();
   std::cout << "PASS deterministic probe reconciliation and native error-path tests (no live kernel measurements)\n";
 }

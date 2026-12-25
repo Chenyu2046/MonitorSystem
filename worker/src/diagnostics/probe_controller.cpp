@@ -12,6 +12,7 @@
 #include "diagnostics/detail/probe_map_traversal.h"
 #include "diagnostics/detail/probe_cpu_list.h"
 #include "diagnostics/detail/probe_snapshot_math.h"
+#include "diagnostics/detail/probe_snapshot_rank.h"
 #include "diagnostics/probe_experiment_log.h"
 
 #include <algorithm>
@@ -459,15 +460,8 @@ int ReadSchedulerMap(const LoadedProbe& loaded, DiagnosticSnapshot* snapshot) {
         return 0;
       });
   if (error) return error;
-  std::sort(snapshot->scheduler.begin(), snapshot->scheduler.end(),
-            [](const auto& left, const auto& right) {
-              return left.switches + left.wakeups >
-                     right.switches + right.wakeups;
-            });
-  constexpr std::size_t kMaxSchedulerSamples = 20;
-  if (snapshot->scheduler.size() > kMaxSchedulerSamples) {
-    snapshot->scheduler.resize(kMaxSchedulerSamples);
-  }
+  detail::KeepTopDiagnostics(&snapshot->scheduler,
+                             detail::SchedulerRanksBefore);
   return 0;
 }
 
