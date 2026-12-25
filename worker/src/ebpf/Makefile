@@ -34,6 +34,9 @@ vmlinux.h:
 		cp $(VMLINUX_H) vmlinux.h; \
 	fi
 
+# Shared per-CPU insertion contract used by the diagnostic hash probes.
+$(addprefix $(OUTPUT_DIR)/,tcp_diag.bpf.o sched_diag.bpf.o oncpu_profile.bpf.o offcpu_profile.bpf.o): percpu_sample.h
+
 # 编译 BPF 程序
 $(OUTPUT_DIR)/%.bpf.o: %.bpf.c vmlinux.h | $(OUTPUT_DIR)
 	$(CLANG) $(BPF_CFLAGS) -c $< -o $@

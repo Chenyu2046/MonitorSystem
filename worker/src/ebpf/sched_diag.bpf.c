@@ -10,6 +10,7 @@
 
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
+#include "percpu_sample.h"
 
 struct sched_stats {
     /* 一个 PID 在当前诊断窗口内的调度事件累计值。 */
@@ -30,11 +31,10 @@ static __always_inline void count_switch(__u32 pid) {
         return;
     }
     struct sched_stats initial = {.switches = 1};
-    struct sched_stats *stats = bpf_map_lookup_elem(&sched_stats_map, &pid);
+    struct sched_stats *stats =
+        lookup_or_insert_sample(&sched_stats_map, &pid, &initial);
     if (stats) {
         stats->switches++;
-    } else {
-        bpf_map_update_elem(&sched_stats_map, &pid, &initial, BPF_ANY);
     }
 }
 
@@ -44,11 +44,10 @@ static __always_inline void count_wakeup(__u32 pid) {
         return;
     }
     struct sched_stats initial = {.wakeups = 1};
-    struct sched_stats *stats = bpf_map_lookup_elem(&sched_stats_map, &pid);
+    struct sched_stats *stats =
+        lookup_or_insert_sample(&sched_stats_map, &pid, &initial);
     if (stats) {
         stats->wakeups++;
-    } else {
-        bpf_map_update_elem(&sched_stats_map, &pid, &initial, BPF_ANY);
     }
 }
 

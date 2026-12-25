@@ -11,6 +11,7 @@
 
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
+#include "percpu_sample.h"
 
 #define MAX_STACK_DEPTH 64
 
@@ -87,12 +88,10 @@ static __always_inline void record_switch_in(
         .samples = 1,
     };
     struct offcpu_value *value =
-        bpf_map_lookup_elem(&offcpu_aggregate, &key);
+        lookup_or_insert_sample(&offcpu_aggregate, &key, &initial);
     if (value) {
         value->total_duration_ns += initial.total_duration_ns;
         value->samples++;
-    } else {
-        bpf_map_update_elem(&offcpu_aggregate, &key, &initial, BPF_ANY);
     }
     bpf_map_delete_elem(&offcpu_start, &pid);
 }

@@ -9,6 +9,7 @@
 
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
+#include "percpu_sample.h"
 
 struct tcp_diag_key {
     /* TGID/PID 让 Manager 能把重传证据关联到进程/线程。 */
@@ -37,11 +38,10 @@ int trace_tcp_retransmit(void *ctx) {
         .pid = (__u32)pid_tgid,
     };
     struct tcp_diag_value initial = {.retransmissions = 1};
-    struct tcp_diag_value *value = bpf_map_lookup_elem(&tcp_diag_map, &key);
+    struct tcp_diag_value *value =
+        lookup_or_insert_sample(&tcp_diag_map, &key, &initial);
     if (value) {
         value->retransmissions++;
-    } else {
-        bpf_map_update_elem(&tcp_diag_map, &key, &initial, BPF_ANY);
     }
     return 0;
 }

@@ -11,6 +11,7 @@
 
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
+#include "percpu_sample.h"
 #include <bpf/bpf_tracing.h>
 
 #define MAX_STACK_DEPTH 64
@@ -55,11 +56,9 @@ int oncpu_sample(struct bpf_perf_event_data *ctx) {
     };
     struct oncpu_stack_value initial = {.samples = 1};
     struct oncpu_stack_value *value =
-        bpf_map_lookup_elem(&oncpu_stack_counts, &key);
+        lookup_or_insert_sample(&oncpu_stack_counts, &key, &initial);
     if (value) {
         value->samples++;
-    } else {
-        bpf_map_update_elem(&oncpu_stack_counts, &key, &initial, BPF_ANY);
     }
     return 0;
 }
