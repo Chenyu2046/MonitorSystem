@@ -156,6 +156,11 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME probe_lifecycle_test COMMAND probe_lifecycle_test)
 
+    add_executable(tc_filter_registry_test tests/tc_filter_registry_test.cpp)
+    target_include_directories(tc_filter_registry_test PRIVATE
+        ${PROJECT_SOURCE_DIR}/worker/include)
+    add_test(NAME tc_filter_registry_test COMMAND tc_filter_registry_test)
+
     add_executable(bpf_counter_contract_test tests/bpf_counter_contract_test.cpp)
     add_test(NAME bpf_counter_contract_test COMMAND bpf_counter_contract_test)
     add_executable(bpf_block_io_contract_test tests/bpf_block_io_contract_test.cpp)
@@ -230,6 +235,7 @@ if(BUILD_TESTING)
         probe_lifecycle_test
         probe_map_traversal_test
         observability_state_regression_test
+        tc_filter_registry_test
         bpf_counter_contract_test
         bpf_block_io_contract_test
     )
