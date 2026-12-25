@@ -59,14 +59,28 @@ if(EBPF_FOUND)
         ${EBPF_SRC_DIR}/offcpu_profile.bpf.c
     )
     
+    set(EBPF_OBJECT_OUTPUTS)
+    set(EBPF_LOCAL_SKELETONS)
+    foreach(BPF_SOURCE IN LISTS EBPF_PROGRAM_SRCS)
+        get_filename_component(BPF_FILENAME "${BPF_SOURCE}" NAME)
+        string(REPLACE ".bpf.c" ".bpf.o" BPF_OBJECT "${BPF_FILENAME}")
+        string(REPLACE ".bpf.c" ".skel.h" BPF_SKELETON "${BPF_FILENAME}")
+        list(APPEND EBPF_OBJECT_OUTPUTS "${EBPF_SRC_DIR}/.output/${BPF_OBJECT}")
+        list(APPEND EBPF_LOCAL_SKELETONS "${EBPF_SRC_DIR}/.output/${BPF_SKELETON}")
+    endforeach()
     add_custom_command(
-        OUTPUT ${EBPF_SKEL_H}
+        OUTPUT ${EBPF_SKEL_H} ${EBPF_OBJECT_OUTPUTS} ${EBPF_LOCAL_SKELETONS}
         COMMAND make -C ${EBPF_SRC_DIR}
         COMMAND ${CMAKE_COMMAND} -E copy ${EBPF_SRC_DIR}/.output/net_stats.skel.h ${EBPF_SKEL_H}
         DEPENDS ${EBPF_PROGRAM_SRCS}
+            ${EBPF_SRC_DIR}/Makefile
+            ${EBPF_SRC_DIR}/vmlinux.h
+            ${EBPF_SRC_DIR}/percpu_sample.h
+            ${EBPF_SRC_DIR}/block_io_semantics.h
         COMMENT "Building eBPF program and generating skeleton"
     )
-    add_custom_target(ebpf_skeleton DEPENDS ${EBPF_SKEL_H})
+    add_custom_target(ebpf_skeleton DEPENDS ${EBPF_SKEL_H} ${EBPF_OBJECT_OUTPUTS}
+        ${EBPF_LOCAL_SKELETONS})
 endif()
 
 # 源文件列表
