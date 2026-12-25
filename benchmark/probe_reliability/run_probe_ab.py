@@ -136,11 +136,18 @@ def sample_phase(arm, name, worker, manager, origin, start_ns, end_ns, load=None
             break
         row = {"phase": name, "elapsed_s": elapsed(origin, current.timestamp_ns),
                **delta(previous, current), "workload_alive": load.alive() if load is not None else False,
-               "workload_cpu_percent_one_core": 0.0,
+               "workload_cpu_percent_one_core": 0.0, "workload_windows": [],
                "cpu_delta_ticks": current.cpu_ticks - previous.cpu_ticks, "rss_pages": current.rss_pages}
         if load is not None:
             current_load = load.counters()
-            row["workload_cpu_percent_one_core"] = sum(delta(a, b)["cpu_percent_one_core"] for a, b in zip(previous_load, current_load))
+            if any(child.timestamp_ns >= end_ns for child in current_load):
+                break
+            for cpu, a, b in zip(load.cpus, previous_load, current_load):
+                metrics = delta(a, b)
+                row["workload_windows"].append({"cpu": cpu, "cpu_delta_ticks": b.cpu_ticks - a.cpu_ticks,
+                                                "window_s": metrics["window_s"],
+                                                "elapsed_s": elapsed(origin, b.timestamp_ns)})
+                row["workload_cpu_percent_one_core"] += metrics["cpu_percent_one_core"]
             previous_load = current_load
         arm["samples"].append(row)
         previous = current

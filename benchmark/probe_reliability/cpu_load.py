@@ -48,6 +48,7 @@ class CpuLoad:
         if not 0 < duration_s <= 300 or not .1 <= setup_s <= 5:
             raise ValueError("invalid load duration or setup deadline")
         self.children = []
+        self.cpus = list(cpus)
         self.start_ns = time.monotonic_ns() + int(setup_s * 1e9)
         self.end_ns = self.start_ns + int(duration_s * 1e9)
         try:
