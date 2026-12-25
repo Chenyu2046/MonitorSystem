@@ -11,7 +11,7 @@ from proc_metrics import delta
 class ProcessTests(unittest.TestCase):
     def test_owned_child_readiness_and_sanitized_logs(self):
         code = ('import time; print("READY",flush=True); print("secret=NEVER_STORE",flush=True); '
-                'print("[KernScopeRpc] sample_sequence=2 success=1 monotonic_ns=99",flush=True); time.sleep(10)')
+                'print("[KernScopeRpc] sample_sequence=2 success=1 monotonic_ns=99 grpc_code=0 retry_count=0 rpc_total_us=10",flush=True); time.sleep(10)')
         process = ManagedProcess([sys.executable, "-c", code], env=os.environ.copy(), ready_line="READY")
         try:
             self.assertTrue(process.ready.wait(2))
@@ -19,13 +19,13 @@ class ProcessTests(unittest.TestCase):
             process.stop(.5)
         records, errors = process.snapshot()
         self.assertEqual(errors, 0)
-        self.assertEqual(records, [("rpc", 99, {"sample_sequence": 2, "success": True})])
+        self.assertEqual(records, [("rpc", 99, {"sample_sequence": 2, "success": True, "grpc_code": 0, "retry_count": 0, "rpc_total_us": 10})])
         self.assertNotIn("NEVER_STORE", str(records))
         self.assertIsNotNone(process.poll())
 
     def test_bad_or_oversized_evidence_is_counted(self):
-        code = ('print("x"*70000+"[KernScopeRpc] sample_sequence=2 success=1 monotonic_ns=99"); '
-                'print("[KernScopeRpc] sample_sequence=2 success=2 monotonic_ns=99")')
+        code = ('print("x"*70000+"[KernScopeRpc] sample_sequence=2 success=1 monotonic_ns=99 grpc_code=0 retry_count=0 rpc_total_us=10"); '
+                'print("[KernScopeRpc] sample_sequence=2 success=2 monotonic_ns=99 grpc_code=0 retry_count=0 rpc_total_us=10")')
         process = ManagedProcess([sys.executable, "-c", code], env=os.environ.copy())
         process.process.wait(timeout=5)
         process.stop()

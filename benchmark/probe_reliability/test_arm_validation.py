@@ -8,7 +8,7 @@ from worker_logs import STANDARD_PROBES
 
 def fixture(mode="adaptive"):
     protocol = {"sample_interval_s": 1, "cpu_workers": 1, "phase_seconds": {"idle": 3, "load": 3, "recovery": 3}}
-    arm = {"mode": mode, "startup": {"probe_mode": mode, "stack_profiling_enabled": False,
+    arm = {"mode": mode, "startup": {"schema_version": 1, "probe_mode": mode, "stack_profiling_enabled": False,
             "ebpf_compiled": True, "normal_interval_ms": 1000, "suspect_interval_ms": 1000,
             "diagnostic_interval_ms": 1000, "profiling_duration_sec": 15,
             "profiling_sample_hz": 49, "cooldown_sec": 10}, "startup_records": 1,

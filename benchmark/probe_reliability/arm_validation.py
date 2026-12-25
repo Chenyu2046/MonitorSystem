@@ -24,7 +24,7 @@ def reasons(arm, protocol):
     issues = []
     mode = arm["mode"]
     startup = arm.get("startup") or {}
-    expected_startup = {"probe_mode": mode, "stack_profiling_enabled": False,
+    expected_startup = {"schema_version": 1, "probe_mode": mode, "stack_profiling_enabled": False,
                         "ebpf_compiled": True, "normal_interval_ms": 1000,
                         "suspect_interval_ms": 1000, "diagnostic_interval_ms": 1000,
                         "profiling_duration_sec": 15, "profiling_sample_hz": 49, "cooldown_sec": 10}

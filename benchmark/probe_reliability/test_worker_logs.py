@@ -7,17 +7,17 @@ def observation(requested=("TCP",), attached=("TCP",), state="SUSPECT", seq=2, n
     active = ",".join(f"{p}:{'attached' if p in attached else 'failed'}" for p in requested)
     parts = ["[KernScope]", "timestamp_ms=456", f"state={state}", "state_before=NORMAL",
              f"sample_sequence={seq}", f"monotonic_ns={now}", f"active_probes={active}",
-             f"probes_ready={int(requested == attached)}", "snapshot_ok=1"]
+             f"probes_ready={int(requested == attached)}", f"snapshot_ok={int(requested == attached)}"]
     for p in ALL_PROBES:
         parts.extend((f"{p}_requested={int(p in requested)}", f"{p}_attached={int(p in attached)}",
-                      f"{p}_available={int(p in attached)}", f"{p}_snapshot_ok=1",
+                      f"{p}_available={int(p in attached)}", f"{p}_snapshot_ok={int(p not in requested or p in attached)}",
                       f"{p}_attach_error=0", f"{p}_snapshot_error=0", f"{p}_retry_count=0"))
     return " ".join(parts)
 
 
 class LogTests(unittest.TestCase):
     def test_startup_confirmation(self):
-        kind, when, row = parse_line("[KernScopeExperiment] probe_mode=always-on stack_profiling_enabled=0 normal_interval_ms=1000 suspect_interval_ms=1000 diagnostic_interval_ms=1000 ebpf_compiled=1 profiling_duration_sec=15 profiling_sample_hz=49 cooldown_sec=10", 10)
+        kind, when, row = parse_line("[KernScopeExperiment] schema_version=1 probe_mode=always-on stack_profiling_enabled=0 normal_interval_ms=1000 suspect_interval_ms=1000 diagnostic_interval_ms=1000 ebpf_compiled=1 profiling_duration_sec=15 profiling_sample_hz=49 cooldown_sec=10", 10)
         self.assertEqual((kind, when, row["probe_mode"], row["ebpf_compiled"]), ("startup", 10, "always-on", True))
         self.assertFalse(row["stack_profiling_enabled"])
 
@@ -37,8 +37,9 @@ class LogTests(unittest.TestCase):
     def test_lifecycle_producer_timestamp_and_rpc(self):
         row = parse_line("[KernScopeProbe] timestamp_ms=456 mode=always-on probe=TCP event=attached error=0 monotonic_ns=42", 123)
         self.assertEqual(row, ("lifecycle", 42, {"mode": "always-on", "probe": "TCP", "event": "attached", "error": 0}))
-        self.assertEqual(parse_line("[KernScopeRpc] sample_sequence=2 success=1 monotonic_ns=99", 123),
-                         ("rpc", 99, {"sample_sequence": 2, "success": True}))
+        self.assertEqual(parse_line("[KernScopeRpc] sample_sequence=2 success=1 monotonic_ns=99 grpc_code=0 retry_count=0 rpc_total_us=177", 123),
+                         ("rpc", 99, {"sample_sequence": 2, "success": True,
+                                      "grpc_code": 0, "retry_count": 0, "rpc_total_us": 177}))
 
     def test_unrelated_and_unknown_log_fields_not_persisted(self):
         self.assertIsNone(parse_line("host=sensitive secret=value"))
@@ -53,6 +54,20 @@ class LogTests(unittest.TestCase):
                      observation().replace("TCP_available=1", "TCP_available=0")):
             with self.subTest(text=text), self.assertRaises((ValueError, KeyError)):
                 parse_line(text, 1)
+
+
+    def test_rejects_ambiguous_probe_and_rpc_success(self):
+        bad = (
+            observation().replace("TCP_attach_error=0", "TCP_attach_error=-5"),
+            observation().replace("TCP_snapshot_error=0", "TCP_snapshot_error=-5"),
+            observation().replace("probes_ready=1", "probes_ready=0"),
+            observation().replace("TCP_retry_count=0", "TCP_retry_count=2"),
+            "[KernScopeRpc] sample_sequence=2 success=1 monotonic_ns=99 grpc_code=14 retry_count=1 rpc_total_us=300",
+            "[KernScopeRpc] sample_sequence=2 success=1 monotonic_ns=99 grpc_code=0 retry_count=-1 rpc_total_us=300",
+        )
+        for line in bad:
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                parse_line(line, 1)
 
 
 if __name__ == "__main__":
