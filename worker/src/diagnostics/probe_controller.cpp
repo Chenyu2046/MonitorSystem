@@ -10,11 +10,11 @@
 
 #include "diagnostics/probe_controller.h"
 #include "diagnostics/detail/probe_map_traversal.h"
+#include "diagnostics/probe_experiment_log.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
-#include <iostream>
 #include <sstream>
 #include <utility>
 #include <vector>
@@ -836,8 +836,8 @@ void ProbeController::LogLifecycle(ProbeKind kind, std::string_view event,
       << " mode="
       << (mode_ == DiagnosticProbeMode::kAlwaysOn ? "always-on" : "adaptive")
       << " probe=" << kProbeNames[Index(kind)] << " event=" << event
-      << " error=" << error << " monotonic_ns=" << monotonic_ns << '\n';
-  std::cout << out.str() << std::flush;
+      << " error=" << error << " monotonic_ns=" << monotonic_ns;
+  WriteProbeExperimentRecord(out.str());
 }
 
 }  // namespace monitor::diagnostics
