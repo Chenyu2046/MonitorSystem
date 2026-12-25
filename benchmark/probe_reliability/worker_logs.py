@@ -109,13 +109,20 @@ def parse_line(line, receipt_ns=None):
     """
     receipt = time.monotonic_ns() if receipt_ns is None else receipt_ns
     prefix, sep, tail = line.rstrip("\r\n").partition(" ")
-    if not sep or prefix not in {"[KernScopeExperiment]", "[KernScope]", "[KernScopeProbe]", "[KernScopeRpc]"}:
+    if not sep or prefix not in {"[KernScopeExperiment]", "[KernScope]", "[KernScopeProbe]", "[KernScopeRpc]", "[KernScopeTcCleanup]"}:
         return None
     kv = fields(tail)
     if prefix == "[KernScopeExperiment]":
         return "startup", receipt, parse_startup(kv)
     if prefix == "[KernScope]":
         return "observation", integer(kv, "monotonic_ns", 1), parse_observation(kv)
+    if prefix == "[KernScopeTcCleanup]":
+        remaining = integer(kv, "remaining", 0)
+        status = choice(kv, "status", {"clean", "unresolved", "uncertain"})
+        if (remaining == 0) != (status == "clean"):
+            raise ValueError("TC cleanup status contradicts remaining owned filters")
+        return "tc_cleanup", integer(kv, "monotonic_ns", 1), {
+            "remaining": remaining, "status": status}
     if prefix == "[KernScopeRpc]":
         success = flag(kv, "success")
         grpc_code = integer(kv, "grpc_code", 0)

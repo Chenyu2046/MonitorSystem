@@ -70,5 +70,12 @@ class LogTests(unittest.TestCase):
                 parse_line(line, 1)
 
 
+    def test_tc_cleanup_evidence_keeps_only_typed_fields(self):
+        self.assertEqual(parse_line("[KernScopeTcCleanup] monotonic_ns=99 remaining=0 status=clean", 123),
+                         ("tc_cleanup", 99, {"remaining": 0, "status": "clean"}))
+        with self.assertRaises(ValueError):
+            parse_line("[KernScopeTcCleanup] monotonic_ns=99 remaining=1 status=clean", 123)
+
+
 if __name__ == "__main__":
     unittest.main()

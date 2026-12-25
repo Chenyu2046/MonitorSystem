@@ -128,10 +128,10 @@ def add_log_evidence(arm, raw_records, arm_origin):
             arm["startup"] = row
             arm["startup_elapsed_s"] = relative
             continue
-        category = {"observation": "observations", "rpc": "rpc", "lifecycle": "lifecycle"}[kind]
+        category = {"observation": "observations", "rpc": "rpc", "lifecycle": "lifecycle", "tc_cleanup": "tc_cleanup"}[kind]
         arm[category].append({"phase": phase_for(relative, arm["phase_boundaries_s"]),
                               "elapsed_s": relative, **row})
-    for category in ("observations", "rpc", "lifecycle"):
+    for category in ("observations", "rpc", "lifecycle", "tc_cleanup"):
         # Keep wire records time-ordered to support independent sequence joins.
         arm[category].sort(key=lambda row: row["elapsed_s"])
 
@@ -181,7 +181,7 @@ def blank_arm(pair, mode):
     return {"pair": pair, "mode": mode, "measurement_source": "procfs", "valid": False,
             "invalid_reasons": [], "startup": None, "startup_records": 0, "startup_elapsed_s": None,
             "manager_ready": False, "phase_boundaries_s": {}, "samples": [], "observations": [],
-            "lifecycle": [], "rpc": [], "log_parse_errors": 0, "worker_exit_code": None,
+            "lifecycle": [], "rpc": [], "tc_cleanup": [], "log_parse_errors": 0, "worker_exit_code": None,
             "manager_exit_code": None, "workload_exit_codes": [], "arm_elapsed_s": None}
 
 

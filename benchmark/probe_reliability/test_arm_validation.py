@@ -12,6 +12,7 @@ def fixture(mode="adaptive"):
             "ebpf_compiled": True, "normal_interval_ms": 1000, "suspect_interval_ms": 1000,
             "diagnostic_interval_ms": 1000, "profiling_duration_sec": 15,
             "profiling_sample_hz": 49, "cooldown_sec": 10}, "startup_records": 1,
+           "tc_cleanup": [{"phase": "shutdown", "status": "clean", "remaining": 0}],
            "worker_exit_code": 0, "manager_exit_code": 0, "manager_ready": True,
            "phase_boundaries_s": {}, "samples": [], "observations": [], "rpc": [],
            "lifecycle": [], "workload_exit_codes": [0]}
@@ -80,7 +81,3 @@ class ValidationTests(unittest.TestCase):
         item["phase"] = "load"
         arm["lifecycle"].append(item)
         self.assertIn("always_on_attachment_not_retained", reasons(arm, protocol))
-
-
-if __name__ == "__main__":
-    unittest.main()

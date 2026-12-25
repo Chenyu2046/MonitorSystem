@@ -36,6 +36,10 @@ def reasons(arm, protocol):
         issues.append("manager_readiness_unconfirmed")
     if arm.get("log_parse_errors", 0):
         issues.append("malformed_or_overflowed_worker_log")
+    cleanup = arm.get("tc_cleanup", [])
+    if (len(cleanup) != 1 or cleanup[0].get("status") != "clean"
+            or cleanup[0].get("remaining") != 0 or cleanup[0].get("phase") != "shutdown"):
+        issues.append("owned_tc_filter_cleanup_unconfirmed")
     if arm.get("startup_records", 0) != 1:
         issues.append("duplicate_or_missing_startup_record")
 
