@@ -51,6 +51,7 @@ constexpr std::array<ProbeKind, 5> kProbeKinds = {
 bool AttachRetryDue(const ProbeController::ProbeStatus& status,
                    ProfileSession::Clock::time_point now) {
   return status.retry_count < kMaxAttachRetries &&
+         status.next_retry_at != ProfileSession::Clock::time_point::max() &&
          now >= status.next_retry_at;
 }
 
@@ -66,8 +67,12 @@ void ScheduleAttachRetry(ProbeController::ProbeStatus* status,
     return;
   }
   const auto multiplier = 1u << (status->retry_count - 1);
-  status->next_retry_at =
-      now + kAttachRetryBaseDelay * static_cast<int>(multiplier);
+  const auto delay = std::chrono::duration_cast<ProfileSession::Clock::duration>(
+      kAttachRetryBaseDelay * static_cast<int>(multiplier));
+  const auto latest = ProfileSession::Clock::time_point::max();
+  // Saturation is the explicit no-further-retry sentinel. Never overflow
+  // the monotonic clock representation or retry immediately after wrapping.
+  status->next_retry_at = now >= latest - delay ? latest : now + delay;
 }
 
 /** @brief attach 成功或 Probe 被撤销时清空重试状态。 */

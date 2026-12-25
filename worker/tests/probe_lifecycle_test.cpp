@@ -637,6 +637,24 @@ void TestProfileStackIdBounds() {
   REQUIRE(!ValidProfileStackId(0, std::numeric_limits<std::uint32_t>::max()));
 }
 
+void TestRetryDeadlineSaturates() {
+  auto calls = std::make_shared<Calls>();
+  calls->attach_error[Index(ProbeKind::kTcp)] = -EAGAIN;
+  ProbeController c({}, 49, 5, DiagnosticProbeMode::kAdaptive, false, false,
+                    std::make_unique<FakeBackend>(calls));
+  const auto latest = Clock::time_point::max();
+  REQUIRE(!c.Apply(State::kSuspect, ProfileType::kOnCpu, latest - 2s));
+  REQUIRE(c.Status(ProbeKind::kTcp).retry_count == 1);
+  REQUIRE(c.Status(ProbeKind::kTcp).next_retry_at == latest);
+  REQUIRE(!c.Apply(State::kDiagnostic, ProfileType::kOnCpu, latest - 1s));
+  REQUIRE(calls->attach[Index(ProbeKind::kTcp)] == 1);
+  REQUIRE(!c.Apply(State::kDiagnostic, ProfileType::kOnCpu, latest));
+  REQUIRE(calls->attach[Index(ProbeKind::kTcp)] == 1);
+  REQUIRE(c.Apply(State::kNormal, ProfileType::kOnCpu, latest));
+  REQUIRE(c.Status(ProbeKind::kTcp).retry_count == 0);
+  REQUIRE(c.Status(ProbeKind::kTcp).next_retry_at == Clock::time_point::min());
+}
+
 }  // namespace
 
 int main() {
@@ -659,5 +677,6 @@ int main() {
   TestPerCpuScratchBounds();
   TestMapSchemaFailClosed();
   TestProfileStackIdBounds();
+  TestRetryDeadlineSaturates();
   std::cout << "PASS deterministic probe reconciliation and native error-path tests (no live kernel measurements)\n";
 }
