@@ -147,3 +147,91 @@ def validate_header(evidence):
     require(evidence["protocol"]["cpu_workers"] <= evidence["environment"]["affinity_cpus"],
             "workload workers exceed available affinity CPUs")
     return evidence
+
+
+def validate_arm_order(evidence):
+    """Reject duplicate/unplanned arms; incomplete runs must be a plan prefix."""
+    planned = [(index, mode)
+               for index, pair in enumerate(evidence["protocol"]["order"], 1)
+               for mode in pair]
+    actual = []
+    for index, arm in enumerate(evidence["arms"]):
+        where = f"arms[{index}]"
+        obj(arm, where)
+        pair = integer(get(arm, "pair", where), f"{where}.pair", 1)
+        mode = get(arm, "mode", where)
+        require(mode in MODES, f"{where}.mode: unknown mode")
+        actual.append((pair, mode))
+        boolean(get(arm, "valid", where), f"{where}.valid")
+        reasons = arr(get(arm, "invalid_reasons", where), f"{where}.invalid_reasons")
+        for reason in reasons:
+            string(reason, f"{where}.invalid_reasons")
+        require(not (arm["valid"] and reasons), f"{where}: contradictory validity")
+    require(actual == planned[:len(actual)],
+            "arms: duplicate, missing-before-later, or unexpected execution order")
+    if evidence["complete"]:
+        require(actual == planned, "complete study missing planned arms")
+    return actual
+
+
+def phase_boundaries(arm, protocol):
+    boundaries = obj(get(arm, "phase_boundaries_s", "arm"), "phase_boundaries_s")
+    require(set(boundaries) == set(PHASES), "missing or unexpected phase boundary")
+    previous_end = 0.0
+    cadence = protocol["sample_interval_s"]
+    for phase in PHASES:
+        values = arr(boundaries[phase], f"boundaries.{phase}")
+        require(len(values) == 2, f"{phase}: expected [start,end]")
+        start, end = [number(value, f"{phase} boundary") for value in values]
+        require(start >= previous_end - 0.001, f"{phase}: overlaps previous phase")
+        require(end > start, f"{phase}: zero or negative duration")
+        configured = protocol["phase_seconds"][phase]
+        # One sampling cadence of scheduling tolerance, but never accept a
+        # window shorter than 80% of the preregistered phase.
+        require(end-start >= max(configured * .8, configured - cadence),
+                f"{phase}: too short")
+        require(end-start <= configured + 2*cadence, f"{phase}: too long")
+        require(start-previous_end <= 2*cadence,
+                f"{phase}: unaccounted gap before phase")
+        previous_end = end
+    return boundaries
+
+
+def sample_rows(arm, protocol, environment, boundaries):
+    rows = arr(get(arm, "samples", "arm"), "samples")
+    by_phase = {phase: [] for phase in MEASURED_PHASES}
+    last_time = -1.0
+    last_end = {phase: boundaries[phase][0] for phase in MEASURED_PHASES}
+    cadence = protocol["sample_interval_s"]
+    # The Worker can run on at most the available logical CPUs; allow small
+    # quantization from process tick granularity and wall-time skew.
+    quantum = environment["clock_ticks"]
+    for index, row in enumerate(rows):
+        where = f"samples[{index}]"
+        obj(row, where)
+        phase = get(row, "phase", where)
+        require(phase in by_phase, f"{where}: unmeasured phase")
+        elapsed = number(get(row, "elapsed_s", where), f"{where}.elapsed_s")
+        duration = number(get(row, "window_s", where), f"{where}.window_s", 0.001)
+        cpu = number(get(row, "cpu_percent_one_core", where), f"{where}.cpu_percent_one_core")
+        number(get(row, "rss_mib", where), f"{where}.rss_mib")
+        alive = boolean(get(row, "workload_alive", where), f"{where}.workload_alive")
+        require(alive == (phase == "load"), f"{where}: unexpected workload state")
+        require(elapsed > last_time, f"{where}: nonmonotonic sample time")
+        start, end = boundaries[phase]
+        # A measurement must be wholly inside its labelled phase. It is not
+        # legitimate to use a phase-crossing interval as an idle sample.
+        require(start - 0.002 <= elapsed-duration <= elapsed <= end + 0.002,
+                f"{where}: sample straddles phase boundary")
+        require(elapsed-duration >= last_end[phase]-0.002, f"{where}: overlapping windows")
+        require(.5*cadence <= duration <= 2*cadence, f"{where}: irregular sampling window")
+        maximum_cpu = 100 * environment["affinity_cpus"] + 200 / quantum / duration
+        require(cpu <= maximum_cpu, f"{where}: impossible CPU percentage")
+        by_phase[phase].append(row)
+        last_time, last_end[phase] = elapsed, elapsed
+    for phase, phase_rows in by_phase.items():
+        require(len(phase_rows) >= 2, f"{phase}: insufficient complete samples")
+        coverage = sum(row["window_s"] for row in phase_rows)
+        actual_duration = boundaries[phase][1] - boundaries[phase][0]
+        require(coverage >= .7*actual_duration, f"{phase}: insufficient measured coverage")
+    return by_phase
