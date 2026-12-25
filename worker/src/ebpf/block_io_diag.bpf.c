@@ -13,8 +13,7 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 
-#define REQ_OP_READ 0
-#define REQ_OP_WRITE 1
+#include "block_io_semantics.h"
 
 struct block_io_key {
     /* request 指针在 issue/complete 之间标识同一个块请求。 */
@@ -26,15 +25,6 @@ struct block_io_start {
     __u64 timestamp_ns;
     __u32 pid;
     __u32 op;
-};
-
-struct block_io_stats {
-    /* per-CPU 累计聚合值，避免高 I/O 事件下跨 CPU 竞争。 */
-    __u64 count;
-    __u64 read_count;
-    __u64 write_count;
-    __u64 total_latency_ns;
-    __u64 max_latency_ns;
 };
 
 struct {
@@ -59,10 +49,13 @@ int BPF_PROG(trace_block_issue, struct request *request) {
     }
 
     struct block_io_key key = {.request = (__u64)request};
+    const __u64 timestamp_ns = bpf_ktime_get_ns();
+    blk_opf_t cmd_flags = 0;
+    const int flags_ok = BPF_CORE_READ_INTO(&cmd_flags, request, cmd_flags) == 0;
     struct block_io_start start = {
-        .timestamp_ns = bpf_ktime_get_ns(),
+        .timestamp_ns = timestamp_ns,
         .pid = (__u32)bpf_get_current_pid_tgid(),
-        .op = BPF_CORE_READ(request, cmd_flags) & 0xff,
+        .op = block_io_decode_op(cmd_flags, flags_ok),
     };
     bpf_map_update_elem(&block_io_start_map, &key, &start, BPF_ANY);
     return 0;
@@ -91,16 +84,7 @@ int BPF_PROG(trace_block_complete, struct request *request,
     struct block_io_stats *stats =
         bpf_map_lookup_elem(&block_io_stats_map, &zero);
     if (stats) {
-        stats->count++;
-        stats->total_latency_ns += latency_ns;
-        if (latency_ns > stats->max_latency_ns) {
-            stats->max_latency_ns = latency_ns;
-        }
-        if (start->op == REQ_OP_WRITE) {
-            stats->write_count++;
-        } else {
-            stats->read_count++;
-        }
+        block_io_record_sample(stats, latency_ns, start->op);
     }
     bpf_map_delete_elem(&block_io_start_map, &key);
     return 0;
